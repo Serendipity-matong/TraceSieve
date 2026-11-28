@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tracesieve"
+version = "0.1.0"
+description = "Critical-path-aware automated bottleneck diagnosis for PyTorch profiler traces"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = [
+    "pytorch",
+    "profiler",
+    "kineto",
+    "ai-infra",
+    "gpu-profiling",
+    "performance-analysis",
+    "distributed-training",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "networkx>=3.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+ui = [
+    "streamlit>=1.30",
+    "plotly>=5.18",
+]
+engines = [
+    "HolisticTraceAnalysis",
+    "TraceLens @ git+https://github.com/AMD-AGI/TraceLens.git",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+tracesieve = "tracesieve.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tracesieve*"]
