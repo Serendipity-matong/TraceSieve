@@ -1,0 +1,152 @@
+"""Markdown and JSON report generators for TraceSieve."""
+
+from __future__ import annotations
+
+from typing import List
+
+from .schema import ComparisonReport, DiagnosisReport, Finding, Severity
+
+_BADGE = {
+    Severity.P0: "🔴 P0",
+    Severity.P1: "🟠 P1",
+    Severity.P2: "🟡 P2",
+}
+
+
+def render_markdown_report(report: DiagnosisReport) -> str:
+    """Render a stakeholder-ready Markdown diagnosis report."""
+    ir = report.ir
+    s = ir.step_summary
+    cp = ir.critical_path
+    caps = ir.capabilities
+
+    lines: List[str] = [
+        "# TraceSieve Diagnosis Report",
+        "",
+        "## 1. Executive Summary",
+        "",
+        f"- **Source Trace(s)**: `{len(ir.source_paths)}` rank(s) (focus rank `{ir.primary_rank}`)",
+        f"- **Engines Active**: HTA=`{caps.hta_available}` | TraceLens=`{caps.tracelens_available}` | Critical Path=`{cp.succeeded}`",
+        f"- **Trace Features**: Shapes=`{caps.has_input_shapes}` | Python Stacks=`{caps.has_python_stacks}` | NCCL=`{caps.has_nccl_events}` | CUDA Sync=`{caps.has_cuda_sync_events}`",
+        "",
+        "| Metric | Value | Share |",
+        "| :--- | ---: | ---: |",
+        f"| Total Analyzed Window | `{s.total_time_ms:.2f} ms` | `100.0%` |",
+        f"| GPU Compute Time | `{s.compute_us / 1000:.2f} ms` | `{s.compute_pct:.1f}%` |",
+        f"| Exposed Communication | `{s.exposed_comm_us / 1000:.2f} ms` | `{s.exposed_comm_pct:.1f}%` |",
+        f"| Overlapped Communication | `{s.overlapped_comm_us / 1000:.2f} ms` | `{(s.overlapped_comm_us / s.total_time_us * 100.0) if s.total_time_us > 0 else 0.0:.1f}%` |",
+        f"| True GPU Idle Time | `{s.true_idle_us / 1000:.2f} ms` | `{s.idle_pct:.1f}%` |",
+        f"| DataLoader Main-Thread Wait | `{ir.dataloader_wait_us / 1000:.2f} ms` | `{(ir.dataloader_wait_us / s.total_time_us * 100.0) if s.total_time_us > 0 else 0.0:.1f}%` |",
+        "",
+    ]
+
+    if cp.succeeded and cp.bound_breakdown_pct:
+        lines.extend(
+            [
+                "### HTA Critical Path Boundedness",
+                "",
+                "| Critical Path Component | Share (%) |",
+                "| :--- | ---: |",
+            ]
+        )
+        for k, v in sorted(cp.bound_breakdown_pct.items(), key=lambda x: -x[1]):
+            lines.append(f"| `{k}` | `{v:.2f}%` |")
+        lines.append("")
+
+    if ir.straggler_info.analyzed and ir.straggler_info.potential_straggler_ranks:
+        lines.append(
+            f"- **Multi-Rank Straggler Candidates**: `{ir.straggler_info.potential_straggler_ranks}`"
+            + (
+                f" (max NCCL skew: `{ir.straggler_info.max_comm_skew_us / 1000:.2f} ms`)"
+                if ir.straggler_info.max_comm_skew_us > 0
+                else ""
+            )
+        )
+        lines.append("")
+
+    lines.extend(["## 2. Prioritized Bottleneck Findings", ""])
+
+    if not report.findings:
+        lines.append("✅ No major performance bottlenecks crossed the alert thresholds for this trace.")
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                "| Priority | Category | Est. Step Gain | CP-Backed | Finding |",
+                "| :--- | :--- | ---: | :---: | :--- |",
+            ]
+        )
+        for f in report.findings:
+            cp_flag = "✅" if f.critical_path_backed else "—"
+            lines.append(
+                f"| {_BADGE[f.severity]} | `{f.category}` | `~{f.estimated_step_gain_ms:.2f} ms` | {cp_flag} | {f.title} |"
+            )
+        lines.append("")
+
+        for f in report.findings:
+            lines.extend(_render_finding_detail(f))
+
+    if ir.warnings or cp.notes:
+        lines.extend(["## 3. Diagnostic Notes & Fallbacks", ""])
+        for note in cp.notes + ir.warnings:
+            lines.append(f"- {note}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _render_finding_detail(f: Finding) -> List[str]:
+    lines = [
+        f"### {_BADGE[f.severity]} {f.title}",
+        "",
+        f"- **Summary**: {f.summary}",
+        f"- **Estimated Step-Time Gain**: `~{f.estimated_step_gain_ms:.2f} ms` "
+        + ("*(weighted by HTA Critical Path)*" if f.critical_path_backed else "*(heuristic without full CP graph)*"),
+        f"- **Root Cause**: {f.root_cause}",
+        "- **Key Evidence**:",
+    ]
+    for k, v in f.evidence.items():
+        lines.append(f"  - `{k}`: `{v}`")
+
+    if f.recommendations:
+        lines.append("- **Recommended Actions**:")
+        for rec in f.recommendations:
+            lines.append(f"  - {rec}")
+
+    if f.anti_recommendations:
+        lines.append("- **Pitfalls to Avoid**:")
+        for anti in f.anti_recommendations:
+            lines.append(f"  - ⚠️ {anti}")
+
+    lines.append("")
+    return lines
+
+
+def render_comparison_markdown(comp: ComparisonReport) -> str:
+    """Render an A/B before-vs-after trace comparison report."""
+    lines: List[str] = [
+        f"# TraceSieve A/B Comparison: {comp.baseline_label} vs. {comp.candidate_label}",
+        "",
+        "## 1. Metric Delta Summary",
+        "",
+        f"| Metric | {comp.baseline_label} | {comp.candidate_label} | Delta | Change (%) |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for m in comp.metric_diffs:
+        sign = "+" if m.delta > 0 else ""
+        lines.append(
+            f"| {m.metric} | `{m.baseline:.2f} {m.unit}` | `{m.candidate:.2f} {m.unit}` "
+            f"| `{sign}{m.delta:.2f} {m.unit}` | `{sign}{m.delta_pct:.1f}%` |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 2. Bottleneck Status Transition",
+            "",
+            f"- **Resolved Bottlenecks**: `{comp.resolved_categories or ['None']}`",
+            f"- **Remaining Bottlenecks**: `{comp.remaining_categories or ['None']}`",
+            f"- **Newly Introduced Bottlenecks**: `{comp.new_categories or ['None']}`",
+            "",
+        ]
+    )
+    return "\n".join(lines)
