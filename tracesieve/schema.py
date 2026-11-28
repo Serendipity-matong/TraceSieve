@@ -1,0 +1,189 @@
+"""Unified Intermediate Representation (IR) and Finding schemas for TraceSieve.
+
+All timestamps and durations inside the IR use integer/float microseconds (us)
+aligned directly to PyTorch Kineto Chrome Trace JSON units, while reported
+step-time gains are expressed in milliseconds (ms) for readability.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from pydantic import BaseModel, Field
+
+
+class Severity(str, Enum):
+    P0 = "P0"  # Critical bottleneck dominating the critical path
+    P1 = "P1"  # Major optimization opportunity
+    P2 = "P2"  # Secondary / advisory finding
+
+
+class TraceCapabilities(BaseModel):
+    """Detected schema features of the uploaded PyTorch Kineto trace(s)."""
+
+    num_ranks: int = 1
+    rank_ids: List[int] = Field(default_factory=lambda: [0])
+    has_gpu_events: bool = False
+    has_profiler_steps: bool = False
+    profiler_steps: List[int] = Field(default_factory=list)
+    has_input_shapes: bool = False
+    has_python_stacks: bool = False
+    has_nccl_events: bool = False
+    has_cuda_sync_events: bool = False
+    hta_available: bool = False
+    tracelens_available: bool = False
+
+
+class StepSummary(BaseModel):
+    """Normalized GPU timeline breakdown for the analyzed step/window."""
+
+    rank: int = 0
+    step_id: Optional[int] = None
+    total_time_us: float = 0.0
+    compute_us: float = 0.0
+    exposed_comm_us: float = 0.0
+    overlapped_comm_us: float = 0.0
+    memory_us: float = 0.0
+    true_idle_us: float = 0.0
+
+    @property
+    def total_time_ms(self) -> float:
+        return self.total_time_us / 1000.0
+
+    @property
+    def compute_pct(self) -> float:
+        return (self.compute_us / self.total_time_us * 100.0) if self.total_time_us > 0 else 0.0
+
+    @property
+    def exposed_comm_pct(self) -> float:
+        return (self.exposed_comm_us / self.total_time_us * 100.0) if self.total_time_us > 0 else 0.0
+
+    @property
+    def idle_pct(self) -> float:
+        return (self.true_idle_us / self.total_time_us * 100.0) if self.total_time_us > 0 else 0.0
+
+
+class CriticalPathInfo(BaseModel):
+    """Summary of HTA Critical Path analysis mapped to event fingerprints."""
+
+    succeeded: bool = False
+    rank: int = 0
+    step_annotation: Optional[str] = None
+    step_instance_id: Optional[int] = None
+    total_cp_duration_us: float = 0.0
+    bound_breakdown_pct: Dict[str, float] = Field(default_factory=dict)
+    # Fingerprints of GPU events on the critical path: (ts_int, dur_int, correlation_int)
+    cp_gpu_keys: Set[Tuple[int, int, int]] = Field(default_factory=set)
+    # Fingerprints of CPU events on the critical path: (ts_int, dur_int, name)
+    cp_cpu_keys: Set[Tuple[int, int, str]] = Field(default_factory=set)
+    # Fallback time intervals [start_us, end_us] of critical path edges/nodes
+    cp_intervals: List[Tuple[float, float]] = Field(default_factory=list)
+    notes: List[str] = Field(default_factory=list)
+
+
+class IdleGapRecord(BaseModel):
+    """Fine-grained GPU idle gap produced by TraceLens IdleTimeAnalyser (or fallback)."""
+
+    gap_id: Optional[int] = None
+    start_us: float
+    end_us: float
+    dur_us: float
+    label: str  # CPU_OP_DOMINATED, LAUNCH_DOMINATED, RUNTIME_DOMINATED, UNTRACED_DOMINATED, etc.
+    drain_type: str = "starved"  # sync_drain | starved | unknown
+    sync_call_name: Optional[str] = None
+    covering_cpu_op: Optional[str] = None
+    call_stack: Optional[str] = None
+    on_critical_path: bool = False
+    cp_overlap_ratio: float = 0.0
+
+
+class OpAggregateRecord(BaseModel):
+    """Per-(operator, call_site) aggregate linking CPU ops, Input Dims, and GPU kernels."""
+
+    op_name: str
+    call_site: str = "<unknown>"
+    call_count: int = 0
+    unique_shape_count: int = 0
+    sample_shapes: List[str] = Field(default_factory=list)
+    total_cpu_us: float = 0.0
+    total_gpu_us: float = 0.0
+    mean_gpu_us: float = 0.0
+    total_kernel_launches: int = 0
+    cp_gpu_us: float = 0.0
+    cp_ratio: float = 0.0
+    bound_type: Optional[str] = None  # compute | memory | launch | unknown
+    sample_kernels: List[str] = Field(default_factory=list)
+
+
+class StragglerInfo(BaseModel):
+    """Multi-rank straggler & collective communication skew summary."""
+
+    analyzed: bool = False
+    potential_straggler_ranks: List[int] = Field(default_factory=list)
+    comm_comp_overlap_pct_by_rank: Dict[int, float] = Field(default_factory=dict)
+    max_comm_skew_us: float = 0.0
+    worst_collective_name: Optional[str] = None
+    per_rank_step_us: Dict[int, float] = Field(default_factory=dict)
+
+
+class UnifiedTraceIR(BaseModel):
+    """Canonical TraceSieve IR fusing HTA and TraceLens views of PyTorch traces."""
+
+    source_paths: List[str]
+    primary_rank: int = 0
+    capabilities: TraceCapabilities = Field(default_factory=TraceCapabilities)
+    step_summary: StepSummary = Field(default_factory=StepSummary)
+    critical_path: CriticalPathInfo = Field(default_factory=CriticalPathInfo)
+    idle_gaps: List[IdleGapRecord] = Field(default_factory=list)
+    op_aggregates: List[OpAggregateRecord] = Field(default_factory=list)
+    straggler_info: StragglerInfo = Field(default_factory=StragglerInfo)
+    dataloader_wait_us: float = 0.0
+    dataloader_cp_us: float = 0.0
+    dataloader_call_count: int = 0
+    warnings: List[str] = Field(default_factory=list)
+
+
+class Finding(BaseModel):
+    """A prioritized, evidence-backed performance bottleneck finding."""
+
+    id: str
+    category: str  # RAGGED_LOOP | SYNC_DRAIN | DATALOADER_STARVATION | ROOFLINE_OP | STRAGGLER_COMM | LAUNCH_OVERHEAD
+    title: str
+    severity: Severity
+    estimated_step_gain_ms: float
+    critical_path_backed: bool = False
+    summary: str
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    root_cause: str
+    recommendations: List[str] = Field(default_factory=list)
+    anti_recommendations: List[str] = Field(default_factory=list)
+
+
+class DiagnosisReport(BaseModel):
+    """Complete single-workload diagnosis report."""
+
+    ir: UnifiedTraceIR
+    findings: List[Finding] = Field(default_factory=list)
+
+
+class ComparisonMetricDiff(BaseModel):
+    metric: str
+    baseline: float
+    candidate: float
+    delta: float
+    delta_pct: float
+    unit: str = "ms"
+
+
+class ComparisonReport(BaseModel):
+    """A/B before-vs-after trace comparison report."""
+
+    baseline_label: str
+    candidate_label: str
+    baseline_report: DiagnosisReport
+    candidate_report: DiagnosisReport
+    metric_diffs: List[ComparisonMetricDiff] = Field(default_factory=list)
+    resolved_categories: List[str] = Field(default_factory=list)
+    remaining_categories: List[str] = Field(default_factory=list)
+    new_categories: List[str] = Field(default_factory=list)
