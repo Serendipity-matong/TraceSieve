@@ -40,8 +40,13 @@ class DataLoaderStarvationDetector(BaseDetector):
         if wait_us < 1000.0 and (wait_us / total_us) < 0.05:
             return []
 
-        cp_backed = ir.critical_path.succeeded and (ir.dataloader_cp_us > 0 or dl_cp_idle_us > 0)
-        eff_us = max(dl_cp_idle_us, ir.dataloader_cp_us) if cp_backed else wait_us
+        raw_cp_us = max(dl_cp_idle_us, ir.dataloader_cp_us)
+        cp_backed = ir.critical_path.succeeded and raw_cp_us > 0
+        # Guard against partial-window CP graphs undercounting full-window DataLoader starvation
+        if cp_backed and raw_cp_us >= 0.25 * wait_us:
+            eff_us = min(raw_cp_us, total_us)
+        else:
+            eff_us = min(wait_us, total_us)
         est_gain_ms = (0.85 * eff_us) / 1000.0
 
         return [

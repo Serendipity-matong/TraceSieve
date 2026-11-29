@@ -365,6 +365,25 @@ def test_detects_cpu_launch_overhead_starvation(tmp_path: Path) -> None:
     assert any("CUDA Graph" in r or "reduce-overhead" in r for r in launch_finding.recommendations)
 
 
+def test_dataloader_partial_cp_window_guard() -> None:
+    """Partial-window HTA CP must not drastically undercount full-window DataLoader starvation."""
+    from tracesieve.detectors.dataloader import DataLoaderStarvationDetector
+    from tracesieve.schema import CriticalPathInfo, StepSummary, UnifiedTraceIR
+
+    ir = UnifiedTraceIR(
+        source_paths=["dummy.json"],
+        step_summary=StepSummary(total_time_us=1_000_000.0, true_idle_us=500_000.0),
+        critical_path=CriticalPathInfo(succeeded=True),
+        dataloader_wait_us=600_000.0,
+        dataloader_cp_us=9_000.0,  # e.g., partial CP window only captured 9ms out of 500ms
+        dataloader_call_count=5,
+    )
+    findings = DataLoaderStarvationDetector().detect(ir)
+    assert len(findings) == 1
+    # Should fall back to full measured 500ms starvation (~425ms gain), NOT 9ms (~7.6ms gain)
+    assert findings[0].estimated_step_gain_ms >= 400.0
+
+
 def test_real_bundled_tracelens_and_hta_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (
@@ -374,6 +393,10 @@ def test_real_bundled_tracelens_and_hta_traces() -> None:
     bert_trace = (
         project_root
         / "TraceLens/tests/traces/h100/gaunernst_bert-small-uncased__1016001.json.gz"
+    )
+    owlv2_trace = (
+        project_root
+        / "TraceLens/tests/traces/h100/google_owlv2-large-patch14-ensemble__1016001.json.gz"
     )
     hta_simple_add = project_root / "HolisticTraceAnalysis/tests/data/critical_path/simple_add"
 
@@ -385,6 +408,15 @@ def test_real_bundled_tracelens_and_hta_traces() -> None:
     if bert_trace.exists():
         rep_bert = analyze_trace(bert_trace, use_hta=True)
         assert "LAUNCH_OVERHEAD" in {f.category for f in rep_bert.findings}
+
+    if owlv2_trace.exists():
+        rep_owl = analyze_trace(owlv2_trace, use_hta=True)
+        assert rep_owl.ir.critical_path.succeeded is True
+        assert rep_owl.ir.critical_path.bound_breakdown_pct.get("data_loading", 0.0) > 50.0
+        dl_finding = next(f for f in rep_owl.findings if f.category == "DATALOADER_STARVATION")
+        assert dl_finding.severity.value == "P0"
+        assert dl_finding.critical_path_backed is True
+        assert dl_finding.estimated_step_gain_ms >= 400.0
 
     if hta_simple_add.exists():
         rep_cp = analyze_trace(

@@ -16,7 +16,13 @@ class HTAAdapterResult:
     straggler_info: StragglerInfo = field(default_factory=StragglerInfo)
     temporal_by_rank: Dict[int, Dict[str, float]] = field(default_factory=dict)
     cp_correlations: Set[int] = field(default_factory=set)
+    cp_data_loading_us: float = 0.0
     warnings: List[str] = field(default_factory=list)
+
+
+# Plain substrings (no regex metacharacters) to work around HTA's `re.escape()` bug in
+# `TraceSymbolTable.find_matches()` which silently breaks regexes like `.*DataLoader.*`.
+_DEFAULT_HTA_DATA_LOAD_EVENTS = ["DataLoader", "dataloader"]
 
 
 def run_hta_analysis(
@@ -111,6 +117,7 @@ def run_hta_analysis(
                 rank=target_rank,
                 annotation=cp_annotation,
                 instance_id=inst,
+                data_load_events=_DEFAULT_HTA_DATA_LOAD_EVENTS,
             )
             if cp_res is None:
                 continue
@@ -144,12 +151,17 @@ def _populate_cp_info(
     cp.step_instance_id = instance_id
 
     try:
-        summary = cp_graph.summary()
-        if summary is not None:
-            for k, v in summary.items():
-                key = str(k).strip()
-                if key:
-                    cp.bound_breakdown_pct[key] = round(float(v), 2)
+        edf = cp_graph.get_critical_path_breakdown()
+        if edf is not None and not edf.empty:
+            total_dur = float(edf["duration"].sum())
+            if total_dur > 0:
+                grouped = edf.groupby("bound_by")["duration"].sum()
+                for k, v in grouped.items():
+                    key = str(k).strip()
+                    if key:
+                        cp.bound_breakdown_pct[key] = round(float(v) / total_dur * 100.0, 2)
+                if "data_loading" in grouped.index:
+                    result.cp_data_loading_us = float(grouped["data_loading"])
     except Exception:
         pass
 

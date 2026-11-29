@@ -94,6 +94,8 @@ def analyze_trace(
 
         if hta_res.critical_path.succeeded:
             _align_critical_path(ir, hta_res.cp_correlations, hta_res.critical_path.cp_intervals, tl_res)
+            if hta_res.cp_data_loading_us > ir.dataloader_cp_us:
+                ir.dataloader_cp_us = hta_res.cp_data_loading_us
 
     if tl_res.max_comm_skew_us > 0:
         ir.straggler_info.max_comm_skew_us = tl_res.max_comm_skew_us
