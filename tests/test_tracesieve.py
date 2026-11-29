@@ -300,11 +300,80 @@ def test_ab_comparison_resolves_bottlenecks(tmp_path: Path) -> None:
     assert "Occ4D Ragged Padding" in md
 
 
+def test_detects_cpu_launch_overhead_starvation(tmp_path: Path) -> None:
+    """Static-shape eager small-kernel workload should trigger LAUNCH_OVERHEAD with CUDA Graph advice."""
+    events = []
+    t = 2_000_000.0
+    pid_cpu = 200
+    tid_main = 200
+    pid_gpu = 0
+    stream = 7
+    corr = 500
+
+    # 40 fixed-shape tiny ops: 120 us CPU dispatch gap vs 12 us GPU kernel (~90% GPU idle!)
+    for _ in range(40):
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::add",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t,
+                "dur": 90.0,
+                "args": {"External id": corr, "Input Dims": [[32, 256], [32, 256]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t + 75.0,
+                "dur": 10.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "vectorized_elementwise_kernel_add",
+                "pid": pid_gpu,
+                "tid": stream,
+                "ts": t + 95.0,
+                "dur": 12.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 130.0
+        corr += 1
+
+    trace_file = tmp_path / "small_eager.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    categories = {f.category for f in report.findings}
+    assert "LAUNCH_OVERHEAD" in categories
+    assert "RAGGED_LOOP" not in categories  # static shapes must NOT trigger ragged loop
+
+    launch_finding = next(f for f in report.findings if f.category == "LAUNCH_OVERHEAD")
+    assert launch_finding.evidence["static_shape_friendly"] is True
+    assert launch_finding.evidence["starved_idle_pct"] >= 70.0
+    assert any("CUDA Graph" in r or "reduce-overhead" in r for r in launch_finding.recommendations)
+
+
 def test_real_bundled_tracelens_and_hta_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (
         project_root
         / "TraceLens/tests/traces/h100/Qwen_Qwen1.5-0.5B-Chat__1016005.json.gz"
+    )
+    bert_trace = (
+        project_root
+        / "TraceLens/tests/traces/h100/gaunernst_bert-small-uncased__1016001.json.gz"
     )
     hta_simple_add = project_root / "HolisticTraceAnalysis/tests/data/critical_path/simple_add"
 
@@ -312,6 +381,10 @@ def test_real_bundled_tracelens_and_hta_traces() -> None:
         rep = analyze_trace(qwen_trace, use_hta=True)
         assert rep.ir.step_summary.total_time_ms > 0
         assert len(rep.ir.op_aggregates) > 0
+
+    if bert_trace.exists():
+        rep_bert = analyze_trace(bert_trace, use_hta=True)
+        assert "LAUNCH_OVERHEAD" in {f.category for f in rep_bert.findings}
 
     if hta_simple_add.exists():
         rep_cp = analyze_trace(

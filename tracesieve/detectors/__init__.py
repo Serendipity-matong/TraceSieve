@@ -2,6 +2,7 @@
 
 from .base import BaseDetector
 from .dataloader import DataLoaderStarvationDetector
+from .launch_overhead import LaunchOverheadDetector
 from .ragged_loop import RaggedLoopDetector
 from .roofline_op import RooflineOpDetector
 from .straggler_comm import StragglerCommDetector
@@ -11,6 +12,7 @@ DEFAULT_DETECTORS = [
     RaggedLoopDetector(),
     SyncDrainDetector(),
     DataLoaderStarvationDetector(),
+    LaunchOverheadDetector(),
     StragglerCommDetector(),
     RooflineOpDetector(),
 ]
@@ -19,6 +21,7 @@ __all__ = [
     "BaseDetector",
     "DEFAULT_DETECTORS",
     "DataLoaderStarvationDetector",
+    "LaunchOverheadDetector",
     "RaggedLoopDetector",
     "RooflineOpDetector",
     "StragglerCommDetector",
