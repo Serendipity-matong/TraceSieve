@@ -1,5 +1,9 @@
 # TraceSieve
 
+[![CI](https://github.com/Serendipity-matong/TraceSieve/actions/workflows/ci.yml/badge.svg)](https://github.com/Serendipity-matong/TraceSieve/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Critical-path-aware automated bottleneck diagnosis for PyTorch profiler (`.json` / `.json.gz`) traces.**
 
 TraceSieve bridges the gap between **macro distributed execution graphs** ([HTA / HolisticTraceAnalysis](https://github.com/facebookresearch/HolisticTraceAnalysis)) and **micro operator / idle-gap attribution** ([TraceLens](https://github.com/AMD-AGI/TraceLens)), while adding specialized detectors for real-world autonomous driving & multimodal training bottlenecks — such as **variable-length (ragged) sequential loops** (`single_loss`, per-sample refine/patch) where generic tools mistakenly recommend static CUDA Graphs.
