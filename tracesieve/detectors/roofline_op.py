@@ -17,8 +17,12 @@ class RooflineOpDetector(BaseDetector):
             return []
 
         cp_active = ir.critical_path.succeeded
+        spconv_claimed = ir.spconv_profile.total_simt_kernel_count > 0
         scored = []
         for op in ir.op_aggregates:
+            # Avoid duplicating spconv forward/backward ops already merged into SPCONV_FP32_SIMT
+            if spconv_claimed and _is_spconv_aggregate(op.op_name, op.sample_kernels):
+                continue
             # Skip non-critical-path ops when HTA Critical Path succeeded and proved they are hidden
             if cp_active and op.cp_gpu_us <= 0 and op.total_gpu_us > 0:
                 continue
@@ -81,3 +85,14 @@ class RooflineOpDetector(BaseDetector):
                 )
             )
         return findings
+
+
+def _is_spconv_aggregate(op_name: str, sample_kernels: List[str]) -> bool:
+    low = op_name.lower()
+    if any(k in low for k in ("spconv", "sparseconv", "submconv", "indice_conv", "implicit_gemm")):
+        return True
+    for kn in sample_kernels:
+        klow = kn.lower()
+        if "cumm::conv" in klow or "cumm::gemm" in klow or "simt_f32" in klow or "spconv" in klow:
+            return True
+    return False

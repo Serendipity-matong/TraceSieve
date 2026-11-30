@@ -195,6 +195,48 @@ class CheckpointProfile(BaseModel):
     saves: List[CheckpointSaveRecord] = Field(default_factory=list)
 
 
+class KernelMatchStat(BaseModel):
+    """Per-kernel-name count and GPU duration summary."""
+
+    kernel_name: str
+    count: int = 0
+    total_us: float = 0.0
+    avg_us: float = 0.0
+
+
+class SpconvDirectionProfile(BaseModel):
+    """Kernel-level execution path breakdown for one spconv direction (forward/backward)."""
+
+    direction: str  # forward | backward | unknown
+    op_names: List[str] = Field(default_factory=list)
+    op_call_count: int = 0
+    op_total_gpu_us: float = 0.0  # ALL GPU kernels linked to spconv ops in this direction
+    all_linked_kernel_count: int = 0
+    simt_kernel_count: int = 0
+    simt_total_us: float = 0.0  # ONLY matched FP32 SIMT GPU kernels
+    simt_kernels: List[KernelMatchStat] = Field(default_factory=list)
+    tensor_core_kernel_count: int = 0
+    tensor_core_total_us: float = 0.0
+    other_kernel_count: int = 0
+    other_kernel_total_us: float = 0.0
+
+    @property
+    def simt_share_of_op_gpu_pct(self) -> float:
+        return (self.simt_total_us / self.op_total_gpu_us * 100.0) if self.op_total_gpu_us > 0 else 0.0
+
+
+class SpconvProfile(BaseModel):
+    """Aggregated spconv / cumm execution-path profile across forward & backward."""
+
+    detected: bool = False
+    forward: Optional[SpconvDirectionProfile] = None
+    backward: Optional[SpconvDirectionProfile] = None
+    unknown: Optional[SpconvDirectionProfile] = None
+    total_simt_kernel_count: int = 0
+    total_simt_us: float = 0.0
+    total_spconv_gpu_us: float = 0.0
+
+
 class UnifiedTraceIR(BaseModel):
     """Canonical TraceSieve IR fusing HTA and TraceLens views of PyTorch traces."""
 
@@ -208,6 +250,7 @@ class UnifiedTraceIR(BaseModel):
     straggler_info: StragglerInfo = Field(default_factory=StragglerInfo)
     dataloader_profile: DataLoaderProfile = Field(default_factory=DataLoaderProfile)
     checkpoint_profile: CheckpointProfile = Field(default_factory=CheckpointProfile)
+    spconv_profile: SpconvProfile = Field(default_factory=SpconvProfile)
     dataloader_wait_us: float = 0.0
     dataloader_cp_us: float = 0.0
     dataloader_call_count: int = 0

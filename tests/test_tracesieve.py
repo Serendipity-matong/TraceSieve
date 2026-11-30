@@ -961,6 +961,186 @@ def test_detects_periodic_checkpoint_saves_separately(tmp_path: Path) -> None:
     assert "SPCONV_ALLOW_TF32" in md or "checkpoint" in md.lower()
 
 
+def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
+    """spconv forward & backward hitting cumm::conv::main::Simt_f32 must merge into ONE P0 finding with exact SIMT vs total op GPU stats."""
+    events = []
+    main_pid = 1000
+    main_tid = 1000
+    gpu_pid = 0
+    stream = 7
+    t = 80_000_000.0
+    corr = 5000
+
+    # Forward spconv ops: 20 calls; each launches 1 SIMT fprop kernel (75ms) + 1 aux indice kernel (25ms)
+    # => Forward total spconv GPU = 2.00s, Forward FP32 SIMT GPU = 1.50s (75.0%)
+    for _ in range(20):
+        op_s = t
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "spconv::implicit_gemm",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": op_s,
+                "dur": 200.0,
+                "args": {"External id": corr},
+            }
+        )
+        # Launch 1: SIMT fprop
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": op_s + 20.0,
+                "dur": 20.0,
+                "args": {"correlation": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "cumm::conv::main::Simt_f32f32f32f32f32tnt_m64n64k8_fprop",
+                "pid": gpu_pid,
+                "tid": stream,
+                "ts": t + 50.0,
+                "dur": 75_000.0,
+                "args": {"correlation": corr, "stream": stream},
+            }
+        )
+        corr += 1
+        # Launch 2: non-SIMT auxiliary indice/gather kernel
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": op_s + 80.0,
+                "dur": 20.0,
+                "args": {"correlation": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "spconv::get_indice_pairs_implicit_gemm_kernel",
+                "pid": gpu_pid,
+                "tid": stream,
+                "ts": t + 75_100.0,
+                "dur": 25_000.0,
+                "args": {"correlation": corr, "stream": stream},
+            }
+        )
+        corr += 1
+        t += 101_000.0
+
+    # Backward spconv ops: 20 calls under autograd evaluate_function Backward;
+    # each launches 1 SIMT dgrad (90ms) + 1 SIMT wgrad (70ms) + 1 aux kernel (61.5ms)
+    # => Backward total spconv GPU = 4.43s, Backward FP32 SIMT GPU = 3.20s (72.2%)
+    for _ in range(20):
+        bwd_s = t
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "autograd::engine::evaluate_function: SparseConvolutionBackward",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": bwd_s,
+                "dur": 400.0,
+            }
+        )
+        # Inner op intentionally named `spconv::implicit_gemm` (without "backward") to verify enclosing stack attribution
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "spconv::implicit_gemm",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": bwd_s + 20.0,
+                "dur": 300.0,
+            }
+        )
+        for kname, kdur, offset, gpu_off in (
+            ("cumm::conv::main::Simt_f32f32f32f32f32tnt_m64n64k8_dgrad", 90_000.0, 40.0, 50.0),
+            ("cumm::conv::main::Simt_f32f32f32f32f32tnt_m64n64k8_wgrad", 70_000.0, 100.0, 90_100.0),
+            ("spconv::gather_features_kernel", 61_500.0, 160.0, 160_200.0),
+        ):
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "cuda_runtime",
+                    "name": "cudaLaunchKernel",
+                    "pid": main_pid,
+                    "tid": main_tid,
+                    "ts": bwd_s + offset,
+                    "dur": 20.0,
+                    "args": {"correlation": corr},
+                }
+            )
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "kernel",
+                    "name": kname,
+                    "pid": gpu_pid,
+                    "tid": stream,
+                    "ts": t + gpu_off,
+                    "dur": kdur,
+                    "args": {"correlation": corr, "stream": stream},
+                }
+            )
+            corr += 1
+        t += 223_000.0
+
+    trace_file = tmp_path / "spconv_simt_fwd_bwd.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    sp = report.ir.spconv_profile
+    assert sp.detected is True
+    assert sp.forward is not None and sp.backward is not None
+    # Forward: 2.00s total spconv GPU, 1.50s exact SIMT GPU (20 kernels)
+    assert abs(sp.forward.op_total_gpu_us - 2_000_000.0) < 1e-3
+    assert abs(sp.forward.simt_total_us - 1_500_000.0) < 1e-3
+    assert sp.forward.simt_kernel_count == 20
+    assert len(sp.forward.simt_kernels) == 1
+    assert "Simt_f32" in sp.forward.simt_kernels[0].kernel_name
+    # Backward: 4.43s total spconv GPU, 3.20s exact SIMT GPU (40 kernels across dgrad + wgrad)
+    assert abs(sp.backward.op_total_gpu_us - 4_430_000.0) < 1e-3
+    assert abs(sp.backward.simt_total_us - 3_200_000.0) < 1e-3
+    assert sp.backward.simt_kernel_count == 40
+    assert len(sp.backward.simt_kernels) == 2
+
+    # Exactly ONE merged P0 SPCONV_FP32_SIMT finding, and NO duplicate spconv ROOFLINE_OP
+    sp_findings = [f for f in report.findings if f.category == "SPCONV_FP32_SIMT"]
+    assert len(sp_findings) == 1
+    sf = sp_findings[0]
+    assert sf.severity.value == "P0"
+    assert "forward & backward" in sf.title.lower()
+    assert any("SPCONV_ALLOW_TF32 = True" in r for r in sf.recommendations)
+    assert "hardware" in sf.evidence["measurement_caveat"].lower()
+    assert not any(
+        f.category == "ROOFLINE_OP" and "spconv" in f.title.lower()
+        for f in report.findings
+    )
+
+    md = render_markdown_report(report)
+    assert "### spconv Execution Path Breakdown" in md
+    assert "Simt_f32f32f32f32f32tnt_m64n64k8_fprop" in md
+    assert "Simt_f32f32f32f32f32tnt_m64n64k8_dgrad" in md
+    assert "Simt_f32f32f32f32f32tnt_m64n64k8_wgrad" in md
+    assert "SPCONV_ALLOW_TF32 = True" in md
+
+
 def test_dataloader_partial_cp_window_guard() -> None:
     """Partial-window HTA CP must not drastically undercount full-window DataLoader starvation."""
     from tracesieve.detectors.dataloader import DataLoaderStarvationDetector

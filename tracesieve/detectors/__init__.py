@@ -6,10 +6,12 @@ from .dataloader import DataLoaderStarvationDetector
 from .launch_overhead import LaunchOverheadDetector
 from .ragged_loop import RaggedLoopDetector
 from .roofline_op import RooflineOpDetector
+from .spconv_simt import SpconvSimtDetector
 from .straggler_comm import StragglerCommDetector
 from .sync_drain import SyncDrainDetector
 
 DEFAULT_DETECTORS = [
+    SpconvSimtDetector(),
     RaggedLoopDetector(),
     SyncDrainDetector(),
     CheckpointOverheadDetector(),
@@ -27,6 +29,7 @@ __all__ = [
     "LaunchOverheadDetector",
     "RaggedLoopDetector",
     "RooflineOpDetector",
+    "SpconvSimtDetector",
     "StragglerCommDetector",
     "SyncDrainDetector",
 ]

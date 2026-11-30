@@ -64,6 +64,39 @@ def render_markdown_report(report: DiagnosisReport) -> str:
         )
         lines.append("")
 
+    sp = ir.spconv_profile
+    if sp.detected and sp.total_simt_kernel_count > 0:
+        lines.extend(
+            [
+                "### spconv Execution Path Breakdown (FP32 SIMT vs. Total Op GPU Time)",
+                "",
+                "| Direction | Total Linked spconv GPU | Matched FP32 SIMT Kernels | FP32 SIMT GPU Time | SIMT Share | Tensor Core GPU Time |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for label, dp in (("Forward", sp.forward), ("Backward", sp.backward), ("Unknown", sp.unknown)):
+            if dp is None or dp.all_linked_kernel_count == 0:
+                continue
+            lines.append(
+                f"| `{label}` | `{dp.op_total_gpu_us / 1e6:.2f}s` (`{dp.all_linked_kernel_count}` kernels) "
+                f"| `{dp.simt_kernel_count}` | `{dp.simt_total_us / 1e6:.2f}s` "
+                f"| `{dp.simt_share_of_op_gpu_pct:.1f}%` | `{dp.tensor_core_total_us / 1e6:.2f}s` |"
+            )
+        lines.append("")
+        for label, dp in (("Forward", sp.forward), ("Backward", sp.backward), ("Unknown", sp.unknown)):
+            if dp is None or not dp.simt_kernels:
+                continue
+            lines.append(f"- **{label} Matched FP32 SIMT Kernels**:")
+            for k in dp.simt_kernels:
+                lines.append(
+                    f"  - `{k.kernel_name}`: `{k.count}x`, total `{k.total_us / 1000:.2f} ms` (avg `{k.avg_us / 1000:.3f} ms`)"
+                )
+        lines.append(
+            "- *Note*: Kernel names identify the dispatched execution path (`Simt_f32` vs. Tensor Core); "
+            "actual Tensor Core utilization must be measured with hardware counters (e.g., Nsight Compute / `ncu`)."
+        )
+        lines.append("")
+
     ckpt = ir.checkpoint_profile
     if ckpt.save_count > 0:
         step_note = (

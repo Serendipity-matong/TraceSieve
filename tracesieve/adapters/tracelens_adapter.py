@@ -14,7 +14,10 @@ from ..schema import (
     CheckpointSaveRecord,
     DataLoaderProfile,
     IdleGapRecord,
+    KernelMatchStat,
     OpAggregateRecord,
+    SpconvDirectionProfile,
+    SpconvProfile,
     StepSummary,
     TraceCapabilities,
     WorkerBatchRecord,
@@ -32,6 +35,7 @@ class TraceLensAdapterResult:
     op_gpu_events: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = field(default_factory=dict)
     dataloader_profile: DataLoaderProfile = field(default_factory=DataLoaderProfile)
     checkpoint_profile: CheckpointProfile = field(default_factory=CheckpointProfile)
+    spconv_profile: SpconvProfile = field(default_factory=SpconvProfile)
     dataloader_wait_us: float = 0.0
     dataloader_call_count: int = 0
     dataloader_intervals: List[Tuple[float, float]] = field(default_factory=list)
@@ -123,9 +127,10 @@ def run_tracelens_analysis(
     data = raw_trace if raw_trace is not None else load_raw_trace(trace_path)
     events = data.get("traceEvents", [])
 
-    # Always scan raw events for DataLoader wait intervals & checkpoint save spans
+    # Always scan raw events for DataLoader wait intervals, checkpoint saves, and spconv kernel paths
     _extract_dataloader_events(events, result)
     _extract_checkpoint_events(events, result)
+    _extract_spconv_profile(events, result)
 
     if tl_ok:
         try:
@@ -1009,6 +1014,300 @@ def _extract_checkpoint_events(events: List[Dict[str, Any]], result: TraceLensAd
         profiled_step_count=profiled_step_count,
         saves_per_step_ratio=round(len(records) / profiled_step_count, 2) if profiled_step_count > 0 else 0.0,
         saves=records,
+    )
+
+
+_SPCONV_OP_MARKERS = (
+    "spconv",
+    "sparseconv",
+    "submconv",
+    "indiceconv",
+    "indice_conv",
+    "implicit_gemm",
+    "get_indice_pairs",
+    "cumm::conv",
+    "cumm::gemm",
+)
+_SPCONV_KERNEL_MARKERS = (
+    "cumm::conv::",
+    "cumm::gemm::",
+    "spconv",
+    "implicit_gemm",
+    "indice_conv",
+    "subm_conv",
+    "get_indice_pairs",
+)
+_BWD_MARKERS = (
+    "backward",
+    "bwd",
+    "dgrad",
+    "wgrad",
+    "kbackward",
+    "kbwd",
+    "autograd::engine::evaluate_function",
+)
+_TENSOR_CORE_MARKERS = (
+    "tensorop",
+    "volta_",
+    "turing_",
+    "ampere_",
+    "hopper_",
+    "tf32",
+    "wmma",
+    "mma_",
+    "_f16",
+    "_bf16",
+    "f16_",
+    "bf16_",
+)
+
+
+def _is_spconv_op_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _SPCONV_OP_MARKERS)
+
+
+def _is_spconv_kernel_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _SPCONV_KERNEL_MARKERS)
+
+
+def _is_backward_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _BWD_MARKERS)
+
+
+def _is_spconv_simt_f32_kernel(name: str) -> bool:
+    low = name.lower()
+    if not ("cumm::" in low or "spconv" in low):
+        return False
+    if "tf32" in low or "tensorop" in low:
+        return False
+    if "simt_f32" in low or "simtf32" in low:
+        return True
+    return "simt" in low and ("f32" in low or "float" in low)
+
+
+def _is_spconv_tensor_core_kernel(name: str) -> bool:
+    low = name.lower()
+    if _is_spconv_simt_f32_kernel(name):
+        return False
+    if not ("cumm::" in low or "spconv" in low):
+        return False
+    return any(m in low for m in _TENSOR_CORE_MARKERS)
+
+
+def _infer_kernel_direction(kname: str) -> str:
+    low = kname.lower()
+    if any(t in low for t in ("dgrad", "wgrad", "kbackward", "kbwd", "backward", "bwd")):
+        return "backward"
+    if any(t in low for t in ("fprop", "kforward", "kfwd", "forward", "fwd")):
+        return "forward"
+    return "unknown"
+
+
+def _extract_spconv_profile(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
+    """Scan all spconv-linked GPU kernels across forward & backward and separate SIMT vs. total GPU time."""
+    main_pid = result.dataloader_profile.main_pid or _infer_main_pid(events)
+
+    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool, bool]]] = defaultdict(list)
+    launches_by_tid: Dict[Tuple[str, str], List[Tuple[float, int]]] = defaultdict(list)
+    ext_id_context: Dict[int, Tuple[bool, str, str]] = {}
+    gpu_kernels: List[Tuple[str, float, int, int]] = []
+    spconv_cpu_ops_by_dir: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
+
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        ts = float(ev.get("ts", 0.0) or 0.0)
+        end = ts + dur
+        cat = str(ev.get("cat", "")).lower()
+        name = str(ev.get("name", ""))
+        pid = str(ev.get("pid", ""))
+        tid = str(ev.get("tid", ""))
+        args = ev.get("args") or {}
+
+        if cat == "kernel":
+            corr = int(args.get("correlation", -1) or -1)
+            ext_id = int(args.get("External id", -1) or -1)
+            gpu_kernels.append((name, dur, corr, ext_id))
+            continue
+
+        if main_pid is not None and pid and pid != main_pid:
+            continue
+
+        if cat in ("cuda_runtime", "cuda_driver"):
+            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
+            if corr > 0:
+                launches_by_tid[(pid, tid)].append((ts, corr))
+            continue
+
+        if cat in ("cpu_op", "user_annotation", "python_function"):
+            is_sp = _is_spconv_op_name(name)
+            is_bwd = _is_backward_name(name)
+            is_cpu_op = cat == "cpu_op"
+            scopes_by_tid[(pid, tid)].append((ts, end, name, is_sp, is_bwd, is_cpu_op))
+            ext_id = int(args.get("External id", -1) or -1)
+            if ext_id > 0 and is_sp:
+                ext_id_context[ext_id] = (True, name, "backward" if is_bwd else "forward")
+
+    if not gpu_kernels:
+        return
+
+    # Two-pointer per-thread sweep mapping each launch correlation ID to its active CPU scope stack
+    corr_context: Dict[int, Tuple[bool, str, str]] = {}
+    for key, launches in launches_by_tid.items():
+        scopes = scopes_by_tid.get(key, [])
+        if not scopes:
+            continue
+        scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        launches.sort(key=lambda x: x[0])
+
+        active: List[Tuple[float, float, str, bool, bool, bool]] = []
+        si = 0
+        ns = len(scopes)
+        for rts, corr in launches:
+            while si < ns and scopes[si][0] <= rts + 0.5:
+                sc = scopes[si]
+                if sc[1] >= rts - 0.5:
+                    active.append(sc)
+                si += 1
+            if active:
+                active = [sc for sc in active if sc[1] >= rts - 0.5]
+            if not active:
+                continue
+
+            has_sp = any(sc[3] for sc in active)
+            has_bwd = any(sc[4] for sc in active)
+            sp_op = ""
+            if has_sp:
+                # Prefer innermost spconv cpu_op, else innermost spconv scope
+                sp_cpu = [sc[2] for sc in active if sc[3] and sc[5]]
+                sp_any = [sc[2] for sc in active if sc[3]]
+                sp_op = sp_cpu[-1] if sp_cpu else sp_any[-1]
+            else:
+                cpu_names = [sc[2] for sc in active if sc[5]]
+                sp_op = cpu_names[-1] if cpu_names else active[-1][2]
+            direction = "backward" if has_bwd else "forward"
+            corr_context[corr] = (has_sp, sp_op, direction)
+
+    # Also track outermost spconv CPU ops per direction for op_call_count
+    for key, scopes in scopes_by_tid.items():
+        scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        active_bwd_end = -1.0
+        for s, e, name, is_sp, is_bwd, is_cpu_op in scopes:
+            if is_bwd and e > active_bwd_end:
+                active_bwd_end = e
+            if is_sp and is_cpu_op:
+                d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
+                spconv_cpu_ops_by_dir[d].append((s, e, name))
+
+    # Aggregate all spconv-associated GPU kernels by direction
+    dir_stats: Dict[str, Dict[str, Any]] = {}
+    for kname, kdur, corr, ext_id in gpu_kernels:
+        ctx = corr_context.get(corr) if corr > 0 else None
+        if ctx is None and ext_id > 0:
+            ctx = ext_id_context.get(ext_id)
+
+        is_sp_op = bool(ctx and ctx[0])
+        is_sp_kern = _is_spconv_kernel_name(kname)
+        if not (is_sp_op or is_sp_kern):
+            continue
+
+        # Direction: enclosing autograd/CPU scope first, refined by kernel name if unknown
+        kdir = _infer_kernel_direction(kname)
+        if ctx and ctx[2] in ("forward", "backward"):
+            direction = ctx[2]
+            # If kernel name explicitly proves backward (dgrad/wgrad) while CPU scope didn't say backward, trust backward
+            if direction == "forward" and kdir == "backward":
+                direction = "backward"
+        else:
+            direction = kdir
+
+        bucket = dir_stats.get(direction)
+        if bucket is None:
+            bucket = {
+                "op_names": set(),
+                "op_total_gpu_us": 0.0,
+                "all_linked_kernel_count": 0,
+                "simt_kernel_count": 0,
+                "simt_total_us": 0.0,
+                "simt_by_name": defaultdict(lambda: [0, 0.0]),
+                "tc_kernel_count": 0,
+                "tc_total_us": 0.0,
+                "other_kernel_count": 0,
+                "other_total_us": 0.0,
+            }
+            dir_stats[direction] = bucket
+
+        if ctx and ctx[0] and ctx[1]:
+            bucket["op_names"].add(ctx[1])
+        bucket["op_total_gpu_us"] += kdur
+        bucket["all_linked_kernel_count"] += 1
+
+        if _is_spconv_simt_f32_kernel(kname):
+            bucket["simt_kernel_count"] += 1
+            bucket["simt_total_us"] += kdur
+            entry = bucket["simt_by_name"][kname]
+            entry[0] += 1
+            entry[1] += kdur
+        elif _is_spconv_tensor_core_kernel(kname):
+            bucket["tc_kernel_count"] += 1
+            bucket["tc_total_us"] += kdur
+        else:
+            bucket["other_kernel_count"] += 1
+            bucket["other_total_us"] += kdur
+
+    if not dir_stats:
+        return
+
+    def _build_dir_profile(d: str) -> Optional[SpconvDirectionProfile]:
+        b = dir_stats.get(d)
+        if b is None:
+            return None
+        simt_list = [
+            KernelMatchStat(
+                kernel_name=kn,
+                count=cnt,
+                total_us=tot,
+                avg_us=(tot / cnt) if cnt > 0 else 0.0,
+            )
+            for kn, (cnt, tot) in sorted(b["simt_by_name"].items(), key=lambda x: -x[1][1])
+        ]
+        # Dedup nested spconv CPU ops for op_call_count
+        raw_ops = [(s, e) for s, e, _n in spconv_cpu_ops_by_dir.get(d, [])]
+        op_call_count = len(_keep_outermost_intervals(raw_ops))
+        return SpconvDirectionProfile(
+            direction=d,
+            op_names=sorted(b["op_names"]),
+            op_call_count=op_call_count,
+            op_total_gpu_us=b["op_total_gpu_us"],
+            all_linked_kernel_count=b["all_linked_kernel_count"],
+            simt_kernel_count=b["simt_kernel_count"],
+            simt_total_us=b["simt_total_us"],
+            simt_kernels=simt_list,
+            tensor_core_kernel_count=b["tc_kernel_count"],
+            tensor_core_total_us=b["tc_total_us"],
+            other_kernel_count=b["other_kernel_count"],
+            other_kernel_total_us=b["other_total_us"],
+        )
+
+    fwd_p = _build_dir_profile("forward")
+    bwd_p = _build_dir_profile("backward")
+    unk_p = _build_dir_profile("unknown")
+    parts = [p for p in (fwd_p, bwd_p, unk_p) if p is not None]
+
+    result.spconv_profile = SpconvProfile(
+        detected=True,
+        forward=fwd_p,
+        backward=bwd_p,
+        unknown=unk_p,
+        total_simt_kernel_count=sum(p.simt_kernel_count for p in parts),
+        total_simt_us=sum(p.simt_total_us for p in parts),
+        total_spconv_gpu_us=sum(p.op_total_gpu_us for p in parts),
     )
 
 
