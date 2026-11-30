@@ -74,6 +74,7 @@ def analyze_trace(
         step_summary=tl_res.step_summary,
         idle_gaps=tl_res.idle_gaps,
         op_aggregates=tl_res.op_aggregates,
+        dataloader_profile=tl_res.dataloader_profile,
         dataloader_wait_us=tl_res.dataloader_wait_us,
         dataloader_call_count=tl_res.dataloader_call_count,
         warnings=list(tl_res.warnings),

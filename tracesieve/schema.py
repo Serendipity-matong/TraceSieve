@@ -127,6 +127,43 @@ class StragglerInfo(BaseModel):
     per_rank_step_us: Dict[int, float] = Field(default_factory=dict)
 
 
+class WorkerBatchRecord(BaseModel):
+    """Per-batch timing breakdown inside a DataLoader worker process."""
+
+    batch_id: Optional[int] = None
+    worker_pid: str = ""
+    fetch_us: float = 0.0
+    get_data_info_us: float = 0.0
+    collate_us: float = 0.0
+    io_read_us: float = 0.0
+    top_inner_op: Optional[str] = None
+    top_inner_us: float = 0.0
+
+    @property
+    def get_data_info_pct(self) -> float:
+        return (self.get_data_info_us / self.fetch_us * 100.0) if self.fetch_us > 0 else 0.0
+
+
+class DataLoaderProfile(BaseModel):
+    """Separated main-process wait vs. DataLoader worker-process timing breakdown."""
+
+    main_pid: Optional[str] = None
+    worker_pids: List[str] = Field(default_factory=list)
+    main_wait_count: int = 0
+    main_wait_us: float = 0.0
+    main_wait_batch_ids: List[int] = Field(default_factory=list)
+    worker_batch_count: int = 0
+    worker_fetch_min_us: float = 0.0
+    worker_fetch_median_us: float = 0.0
+    worker_fetch_max_us: float = 0.0
+    get_data_info_share_min_pct: float = 0.0
+    get_data_info_share_max_pct: float = 0.0
+    collate_total_us: float = 0.0
+    slowest_batch: Optional[WorkerBatchRecord] = None
+    top_worker_inner_ops: List[Dict[str, Any]] = Field(default_factory=list)
+    worker_batches: List[WorkerBatchRecord] = Field(default_factory=list)
+
+
 class UnifiedTraceIR(BaseModel):
     """Canonical TraceSieve IR fusing HTA and TraceLens views of PyTorch traces."""
 
@@ -138,6 +175,7 @@ class UnifiedTraceIR(BaseModel):
     idle_gaps: List[IdleGapRecord] = Field(default_factory=list)
     op_aggregates: List[OpAggregateRecord] = Field(default_factory=list)
     straggler_info: StragglerInfo = Field(default_factory=StragglerInfo)
+    dataloader_profile: DataLoaderProfile = Field(default_factory=DataLoaderProfile)
     dataloader_wait_us: float = 0.0
     dataloader_cp_us: float = 0.0
     dataloader_call_count: int = 0

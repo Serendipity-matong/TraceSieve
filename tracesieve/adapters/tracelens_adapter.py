@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import re
+import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
-import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..loader import ensure_sibling_engines_on_path, load_raw_trace
 from ..schema import (
+    DataLoaderProfile,
     IdleGapRecord,
     OpAggregateRecord,
     StepSummary,
     TraceCapabilities,
+    WorkerBatchRecord,
 )
 
 
@@ -25,6 +28,7 @@ class TraceLensAdapterResult:
     op_correlations: Dict[Tuple[str, str], Set[int]] = field(default_factory=dict)
     # Mapping from (op_name, call_site) -> list of (ts, dur, corr) for GPU kernels
     op_gpu_events: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = field(default_factory=dict)
+    dataloader_profile: DataLoaderProfile = field(default_factory=DataLoaderProfile)
     dataloader_wait_us: float = 0.0
     dataloader_call_count: int = 0
     dataloader_intervals: List[Tuple[float, float]] = field(default_factory=list)
@@ -33,11 +37,21 @@ class TraceLensAdapterResult:
     warnings: List[str] = field(default_factory=list)
 
 
-_DATALOADER_MARKERS = (
-    "DataLoader",
-    "_MultiProcessingDataLoaderIter",
-    "_SingleProcessDataLoaderIter",
-    "dataloader",
+_DL_TIMING_CATS = frozenset({"user_annotation", "dataloader_timing"})
+_BATCH_ID_RE = re.compile(r"batch[\s/_#-]*(\d+)", re.IGNORECASE)
+_IO_READ_KEYWORDS = (
+    "bufferedreader.read",
+    "fileio.read",
+    "bufferedreader.readline",
+    "io.read",
+    "readinto",
+    "pread",
+    "os.read",
+    "posix.read",
+    "pickle.load",
+    "unpickler.load",
+    "imdecode",
+    "cv2.imread",
 )
 
 _SYNC_CALL_NAMES = {
@@ -350,26 +364,285 @@ def _extract_call_site_from_tree(tree, evt: Dict[str, Any]) -> str:
     return "<top-level>"
 
 
-def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
-    intervals: List[Tuple[float, float]] = []
-    count = 0
+def _parse_batch_id(name: str) -> Optional[int]:
+    m = _BATCH_ID_RE.search(name)
+    return int(m.group(1)) if m else None
+
+
+def _is_main_dataloader_wait_name(name: str) -> bool:
+    low = name.lower()
+    if "worker" in low or "get_data_info" in low or "collate" in low:
+        return False
+    if "main dataloader wait" in low or "main_dataloader_wait" in low:
+        return True
+    if "enumerate(dataloader)" in low or (
+        ("dataloaderiter" in low) and "__next__" in low
+    ):
+        return True
+    return False
+
+
+def _is_worker_fetch_name(name: str) -> bool:
+    low = name.lower()
+    return "worker fetch" in low or "worker_fetch" in low
+
+
+def _is_get_data_info_name(name: str) -> bool:
+    low = name.lower()
+    return "get_data_info" in low or "get data info" in low
+
+
+def _is_collate_name(name: str) -> bool:
+    low = name.lower()
+    return "dataloader collate" in low or "dataloader_collate" in low or "collate_fn" in low or "default_collate" in low
+
+
+def _is_io_read_op(name: str) -> bool:
+    low = name.lower()
+    if any(k in low for k in _IO_READ_KEYWORDS):
+        return True
+    if ("bufferedreader" in low or "fileio" in low) and "read" in low:
+        return True
+    return False
+
+
+def _infer_main_pid(events: List[Dict[str, Any]]) -> Optional[str]:
+    """Identify the training main process PID (owns CUDA launches, ProfilerStep, or main dataloader wait)."""
+    explicit_votes: Dict[str, int] = defaultdict(int)
+    runtime_votes: Dict[str, int] = defaultdict(int)
     for ev in events:
-        if not isinstance(ev, dict):
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        pid = str(ev.get("pid", ""))
+        if not pid:
             continue
         cat = str(ev.get("cat", "")).lower()
-        if cat not in ("user_annotation", "cpu_op", "python_function"):
-            continue
         name = str(ev.get("name", ""))
-        if any(m in name for m in _DATALOADER_MARKERS):
-            ts = float(ev.get("ts", 0.0))
-            dur = float(ev.get("dur", 0.0))
-            if dur > 0:
-                intervals.append((ts, ts + dur))
-                count += 1
-    merged = _merge_intervals(intervals)
-    result.dataloader_intervals = merged
-    result.dataloader_wait_us = sum(e - s for s, e in merged)
-    result.dataloader_call_count = count
+        if cat in _DL_TIMING_CATS and _is_main_dataloader_wait_name(name):
+            explicit_votes[pid] += 10
+        elif name.startswith("ProfilerStep"):
+            explicit_votes[pid] += 5
+        elif cat in ("cuda_runtime", "cuda_driver"):
+            runtime_votes[pid] += 1
+    if explicit_votes:
+        return max(explicit_votes.items(), key=lambda x: x[1])[0]
+    if runtime_votes:
+        return max(runtime_votes.items(), key=lambda x: x[1])[0]
+    return None
+
+
+def _keep_outermost_intervals(spans: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Drop intervals strictly nested inside another interval on the same timeline."""
+    if not spans:
+        return []
+    # Sort by start ascending, longest duration first
+    ordered = sorted(spans, key=lambda x: (x[0], -(x[1] - x[0])))
+    kept: List[Tuple[float, float]] = []
+    for s, e in ordered:
+        if kept and s >= kept[-1][0] and e <= kept[-1][1]:
+            continue
+        kept.append((s, e))
+    return kept
+
+
+def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
+    """Separate main-process DataLoader waits from worker-side fetch / get_data_info / collate timings.
+
+    - Accepts both `user_annotation` and `dataloader_timing` categories for timing markers.
+    - Deduplicates main waits by `(main_pid, batch_id)` (or outermost non-nested spans),
+      preventing nested Python frames and worker events from polluting main-thread wait counts.
+    - Attributes `worker fetch/batch N`, `dataset/get_data_info`, `dataloader collate`, and
+      nested worker I/O hotspots (e.g., `BufferedReader.read`) to `DataLoaderProfile`.
+    """
+    main_pid = _infer_main_pid(events)
+    profile = DataLoaderProfile(main_pid=main_pid)
+
+    # 1. Collect main-process waits (deduped by (pid, batch_id) or outermost spans)
+    main_by_batch: Dict[Tuple[str, int], Tuple[float, float]] = {}
+    main_unbatched: List[Tuple[float, float]] = []
+
+    # 2. Collect worker-side events
+    worker_fetches_by_batch: Dict[Tuple[str, int], Tuple[float, float, str]] = {}  # (pid, batch_id) -> (ts, end, tid)
+    worker_fetches_unbatched: List[Tuple[str, str, float, float]] = []  # (pid, tid, ts, end)
+    worker_get_data_info: Dict[str, List[Tuple[float, float]]] = defaultdict(list)  # pid -> [(ts, end)]
+    worker_collate: Dict[str, List[Tuple[float, float]]] = defaultdict(list)  # pid -> [(ts, end)]
+    worker_pids_set: Set[str] = set()
+    # Keep per-pid candidate inner calls (python_function / cpu_op / timing) for worker hotspot attribution
+    per_pid_inner_events: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
+
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        ts = float(ev.get("ts", 0.0) or 0.0)
+        end = ts + dur
+        cat = str(ev.get("cat", "")).lower()
+        name = str(ev.get("name", ""))
+        pid = str(ev.get("pid", ""))
+        tid = str(ev.get("tid", ""))
+
+        # Main-process wait: strictly `user_annotation` or `dataloader_timing`
+        if cat in _DL_TIMING_CATS and _is_main_dataloader_wait_name(name):
+            is_explicit_main = "main dataloader wait" in name.lower() or "main_dataloader_wait" in name.lower()
+            if is_explicit_main or main_pid is None or not pid or pid == main_pid:
+                batch_id = _parse_batch_id(name)
+                if batch_id is not None:
+                    # Dedup by (main, batch_id) even if user_annotation and dataloader_timing use different PID labels
+                    key = ("main", batch_id)
+                    prev = main_by_batch.get(key)
+                    if prev is None or (end - ts) > (prev[1] - prev[0]):
+                        main_by_batch[key] = (ts, end)
+                else:
+                    main_unbatched.append((ts, end))
+                continue
+
+        # Worker-side fetch markers
+        if cat in (_DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_worker_fetch_name(name):
+            worker_pids_set.add(pid)
+            batch_id = _parse_batch_id(name)
+            if batch_id is not None:
+                key = (pid, batch_id)
+                prev = worker_fetches_by_batch.get(key)
+                if prev is None or (end - ts) > (prev[1] - prev[0]):
+                    worker_fetches_by_batch[key] = (ts, end, tid)
+            else:
+                worker_fetches_unbatched.append((pid, tid, ts, end))
+            continue
+
+        # Worker-side dataset/get_data_info
+        if cat in (_DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_get_data_info_name(name):
+            if main_pid is None or pid != main_pid:
+                worker_pids_set.add(pid)
+            worker_get_data_info[pid].append((ts, end))
+            continue
+
+        # Worker-side dataloader collate
+        if cat in (_DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_collate_name(name):
+            if main_pid is None or pid != main_pid:
+                worker_pids_set.add(pid)
+            worker_collate[pid].append((ts, end))
+            continue
+
+        # Track inner calls on potential worker PIDs (non-main PIDs or any PID with worker events)
+        if cat in (_DL_TIMING_CATS | {"cpu_op", "python_function"}) and (
+            main_pid is None or pid != main_pid
+        ):
+            clean = _normalize_frame_name(name)
+            if clean:
+                per_pid_inner_events[pid].append((ts, end, clean))
+
+    # Finalize deduplicated main-process wait intervals & counts
+    main_spans: List[Tuple[float, float]] = list(main_by_batch.values())
+    if main_unbatched:
+        # Only add unbatched outermost spans not already covered by explicit `main dataloader wait/batch N`
+        outer_unbatched = _keep_outermost_intervals(main_unbatched)
+        for s, e in outer_unbatched:
+            if not any(ms <= s + 1.0 and me >= e - 1.0 for ms, me in main_spans):
+                main_spans.append((s, e))
+
+    merged_main = _merge_intervals(main_spans)
+    profile.main_wait_count = len(main_by_batch) if main_by_batch else len(merged_main)
+    if main_by_batch and len(main_spans) > len(main_by_batch):
+        profile.main_wait_count = len(main_spans)
+    profile.main_wait_us = sum(e - s for s, e in merged_main)
+    profile.main_wait_batch_ids = sorted({bid for _, bid in main_by_batch.keys()})
+
+    result.dataloader_intervals = merged_main
+    result.dataloader_wait_us = profile.main_wait_us
+    result.dataloader_call_count = profile.main_wait_count
+
+    # Finalize worker-side batch breakdown
+    worker_batch_specs: List[Tuple[str, Optional[int], float, float]] = []
+    for (pid, bid), (s, e, _tid) in worker_fetches_by_batch.items():
+        worker_batch_specs.append((pid, bid, s, e))
+    if worker_fetches_unbatched:
+        by_pid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+        for pid, _tid, s, e in worker_fetches_unbatched:
+            by_pid[pid].append((s, e))
+        for pid, spans in by_pid.items():
+            for s, e in _keep_outermost_intervals(spans):
+                worker_batch_specs.append((pid, None, s, e))
+
+    global_inner_totals: Dict[str, float] = defaultdict(float)
+    worker_records: List[WorkerBatchRecord] = []
+
+    for pid, bid, s, e in worker_batch_specs:
+        fetch_us = e - s
+        gdi_spans = [
+            (max(s, gs), min(e, ge))
+            for gs, ge in worker_get_data_info.get(pid, [])
+            if gs < e and ge > s
+        ]
+        col_spans = [
+            (max(s, cs), min(e, ce))
+            for cs, ce in worker_collate.get(pid, [])
+            if cs < e and ce > s
+        ]
+        gdi_us = sum(x[1] - x[0] for x in _merge_intervals(gdi_spans))
+        col_us = sum(x[1] - x[0] for x in _merge_intervals(col_spans))
+
+        # Attribute inner hotspots (like BufferedReader.read) inside this worker fetch window
+        inner_by_name: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+        for is_, ie, iname in per_pid_inner_events.get(pid, []):
+            if is_ < e and ie > s:
+                inner_by_name[iname].append((max(s, is_), min(e, ie)))
+
+        io_read_spans: List[Tuple[float, float]] = []
+        top_inner_op: Optional[str] = None
+        top_inner_us = 0.0
+        for iname, ispans in inner_by_name.items():
+            merged_i = _merge_intervals(ispans)
+            idur = sum(x[1] - x[0] for x in merged_i)
+            global_inner_totals[iname] += idur
+            if _is_io_read_op(iname):
+                io_read_spans.extend(merged_i)
+            if idur > top_inner_us:
+                top_inner_us = idur
+                top_inner_op = iname
+
+        io_read_us = sum(x[1] - x[0] for x in _merge_intervals(io_read_spans))
+        worker_records.append(
+            WorkerBatchRecord(
+                batch_id=bid,
+                worker_pid=pid,
+                fetch_us=fetch_us,
+                get_data_info_us=gdi_us,
+                collate_us=col_us,
+                io_read_us=io_read_us,
+                top_inner_op=top_inner_op,
+                top_inner_us=top_inner_us,
+            )
+        )
+
+    profile.worker_pids = sorted(worker_pids_set)
+    profile.collate_total_us = sum(
+        sum(x[1] - x[0] for x in _merge_intervals(spans))
+        for spans in worker_collate.values()
+    )
+
+    if worker_records:
+        worker_records.sort(key=lambda r: r.fetch_us, reverse=True)
+        fetches = [r.fetch_us for r in worker_records]
+        profile.worker_batches = worker_records
+        profile.worker_batch_count = len(worker_records)
+        profile.worker_fetch_min_us = min(fetches)
+        profile.worker_fetch_median_us = statistics.median(fetches)
+        profile.worker_fetch_max_us = max(fetches)
+        profile.slowest_batch = worker_records[0]
+
+        gdi_shares = [r.get_data_info_pct for r in worker_records if r.get_data_info_us > 0]
+        if gdi_shares:
+            profile.get_data_info_share_min_pct = round(min(gdi_shares), 1)
+            profile.get_data_info_share_max_pct = round(max(gdi_shares), 1)
+
+        profile.top_worker_inner_ops = [
+            {"name": name, "total_ms": round(dur / 1000.0, 2), "is_io_read": _is_io_read_op(name)}
+            for name, dur in sorted(global_inner_totals.items(), key=lambda x: -x[1])[:5]
+        ]
+
+    result.dataloader_profile = profile
 
 
 def _run_pure_json_fallback(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:

@@ -64,6 +64,33 @@ def render_markdown_report(report: DiagnosisReport) -> str:
         )
         lines.append("")
 
+    dl = ir.dataloader_profile
+    if dl.worker_batch_count > 0:
+        slowest = dl.slowest_batch
+        lines.extend(
+            [
+                "### DataLoader Main vs. Worker Breakdown",
+                "",
+                f"- **Main-Process Wait (deduped)**: `{dl.main_wait_count}` batch(es), `{dl.main_wait_us / 1000:.2f} ms`",
+                f"- **Worker Batch Fetch ({len(dl.worker_pids)} worker(s), {dl.worker_batch_count} batch(es))**: "
+                f"`{dl.worker_fetch_min_us / 1e6:.2f}s` – `{dl.worker_fetch_max_us / 1e6:.2f}s` "
+                f"(median `{dl.worker_fetch_median_us / 1e6:.2f}s`)",
+            ]
+        )
+        if dl.get_data_info_share_max_pct > 0:
+            lines.append(
+                f"- **`dataset/get_data_info` Share**: `{dl.get_data_info_share_min_pct:.1f}%` – `{dl.get_data_info_share_max_pct:.1f}%`"
+            )
+        if slowest is not None:
+            bid_label = f"Batch {slowest.batch_id}" if slowest.batch_id is not None else "Slowest"
+            detail = f"- **Slowest Worker Batch**: `{bid_label}` (`{slowest.worker_pid}`) = `{slowest.fetch_us / 1e6:.2f}s`"
+            if slowest.get_data_info_us > 0:
+                detail += f" | `get_data_info`: `{slowest.get_data_info_us / 1e6:.2f}s` ({slowest.get_data_info_pct:.1f}%)"
+            if slowest.top_inner_op and slowest.top_inner_us > 0:
+                detail += f" | top inner: `{slowest.top_inner_op}` (`{slowest.top_inner_us / 1e6:.2f}s`)"
+            lines.append(detail)
+        lines.append("")
+
     lines.extend(["## 2. Prioritized Bottleneck Findings", ""])
 
     if not report.findings:

@@ -453,6 +453,182 @@ def test_call_site_strips_addresses_and_skips_builtins(tmp_path: Path) -> None:
     assert "occ4d/refine.py(64): refine_patches" in ragged[0].evidence["call_site"]
 
 
+def test_merged_main_and_worker_dataloader_trace(tmp_path: Path) -> None:
+    """Merged main+5-worker trace with `dataloader_timing` + `user_annotation`:
+    - Main waits deduplicated by `(main_pid, batch_id)` (fast 4.26ms total -> NO false DATALOADER_STARVATION).
+    - Worker fetch / `dataset/get_data_info` / `dataloader collate` attributed strictly to worker side.
+    - Slowest batch 50 (10.74s fetch, 10.13s get_data_info, 8.74s BufferedReader.read) surfaced as P0.
+    """
+    events = []
+    main_pid = 1000
+    main_tid = 1000
+    gpu_pid = 0
+    stream = 7
+    t0 = 10_000_000.0
+
+    # Main process: 3 fast batches totaling 4.26 ms, each emitted under BOTH user_annotation & dataloader_timing
+    # plus nested Python dataloader.py frames that must NOT inflate main wait count!
+    main_waits = [(48, 1_400.0), (49, 1_360.0), (50, 1_500.0)]  # sum = 4.26 ms
+    t = t0
+    corr = 900
+    for bid, dur in main_waits:
+        for cat in ("user_annotation", "dataloader_timing"):
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": cat,
+                    "name": f"main dataloader wait/batch {bid}",
+                    "pid": main_pid,
+                    "tid": main_tid,
+                    "ts": t,
+                    "dur": dur,
+                }
+            )
+        # Nested internal python frame that previously inflated count to 73
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": "torch/utils/data/dataloader.py(630): _next_data",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": t + 50.0,
+                "dur": dur - 100.0,
+            }
+        )
+        # Healthy GPU compute step (200 ms) right after fast fetch
+        t += dur + 10.0
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::mm",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": t,
+                "dur": 50.0,
+                "args": {"External id": corr, "Input Dims": [[4096, 1024], [1024, 1024]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": main_pid,
+                "tid": main_tid,
+                "ts": t + 10.0,
+                "dur": 10.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "ampere_bf16_gemm_kernel",
+                "pid": gpu_pid,
+                "tid": stream,
+                "ts": t + 25.0,
+                "dur": 200_000.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 200_050.0
+        corr += 1
+
+    # 5 Worker processes with fetch latencies 3.18s - 10.74s (81% - 94% in dataset/get_data_info)
+    worker_specs = [
+        (2001, 46, 3_180_000.0, 2_580_000.0, 45_000.0, 2_100_000.0),   # 81.1%
+        (2002, 47, 4_500_000.0, 3_920_000.0, 50_000.0, 3_300_000.0),   # 87.1%
+        (2003, 48, 5_600_000.0, 4_950_000.0, 55_000.0, 4_100_000.0),   # 88.4%
+        (2004, 49, 7_200_000.0, 6_550_000.0, 60_000.0, 5_500_000.0),   # 91.0%
+        (2005, 50, 10_740_000.0, 10_130_000.0, 80_000.0, 8_740_000.0), # 94.3%, batch 50!
+    ]
+    for wpid, bid, fetch_us, gdi_us, col_us, read_us in worker_specs:
+        ws = t0 - fetch_us
+        # Dual-emitted under user_annotation and dataloader_timing to verify deduplication
+        for cat in ("user_annotation", "dataloader_timing"):
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": cat,
+                    "name": f"worker fetch/batch {bid}",
+                    "pid": wpid,
+                    "tid": wpid,
+                    "ts": ws,
+                    "dur": fetch_us,
+                }
+            )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "dataloader_timing",
+                "name": "dataset/get_data_info",
+                "pid": wpid,
+                "tid": wpid,
+                "ts": ws + 10_000.0,
+                "dur": gdi_us,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": "BufferedReader.read",
+                "pid": wpid,
+                "tid": wpid,
+                "ts": ws + 20_000.0,
+                "dur": read_us,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "dataloader_timing",
+                "name": "dataloader collate",
+                "pid": wpid,
+                "tid": wpid,
+                "ts": ws + fetch_us - col_us - 5_000.0,
+                "dur": col_us,
+            }
+        )
+
+    trace_file = tmp_path / "merged_main_5workers.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    dl = report.ir.dataloader_profile
+
+    # Main waits strictly deduplicated to 3 batches (4.26 ms), NOT polluted by worker events
+    assert dl.main_wait_count == 3
+    assert dl.main_wait_batch_ids == [48, 49, 50]
+    assert abs(dl.main_wait_us - 4_260.0) < 1e-3
+
+    # Worker breakdown captured accurately across all 5 workers
+    assert len(dl.worker_pids) == 5
+    assert dl.worker_batch_count == 5
+    assert dl.slowest_batch is not None
+    assert dl.slowest_batch.batch_id == 50
+    assert abs(dl.slowest_batch.fetch_us - 10_740_000.0) < 1e-3
+    assert abs(dl.slowest_batch.get_data_info_us - 10_130_000.0) < 1e-3
+    assert abs(dl.slowest_batch.io_read_us - 8_740_000.0) < 1e-3
+    assert dl.slowest_batch.top_inner_op == "BufferedReader.read"
+
+    # Findings: NO false DATALOADER_STARVATION for 4.26ms; YES P0 DATALOADER_WORKER_BOTTLENECK!
+    categories = {f.category for f in report.findings}
+    assert "DATALOADER_STARVATION" not in categories
+    assert "DATALOADER_WORKER_BOTTLENECK" in categories
+    wb = next(f for f in report.findings if f.category == "DATALOADER_WORKER_BOTTLENECK")
+    assert wb.severity.value == "P0"
+    assert wb.evidence["slowest_batch"]["batch_id"] == 50
+    assert "BufferedReader.read" in wb.summary
+
+    md = render_markdown_report(report)
+    assert "DataLoader Main vs. Worker Breakdown" in md
+    assert "Batch 50" in md
+
+
 def test_dataloader_partial_cp_window_guard() -> None:
     """Partial-window HTA CP must not drastically undercount full-window DataLoader starvation."""
     from tracesieve.detectors.dataloader import DataLoaderStarvationDetector
