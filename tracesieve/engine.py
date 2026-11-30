@@ -75,6 +75,7 @@ def analyze_trace(
         idle_gaps=tl_res.idle_gaps,
         op_aggregates=tl_res.op_aggregates,
         dataloader_profile=tl_res.dataloader_profile,
+        checkpoint_profile=tl_res.checkpoint_profile,
         dataloader_wait_us=tl_res.dataloader_wait_us,
         dataloader_call_count=tl_res.dataloader_call_count,
         warnings=list(tl_res.warnings),
@@ -94,6 +95,25 @@ def analyze_trace(
             ir.dataloader_profile.main_gpu_idle_us = sum(
                 _interval_overlap_us(s, e, sorted_gaps) for s, e in tl_res.dataloader_intervals
             )
+
+    # Compute exact GPU-idle time during each model checkpoint save
+    if ir.checkpoint_profile.saves:
+        sorted_gaps = (
+            sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
+            if not tl_res.gpu_busy_intervals and ir.idle_gaps
+            else []
+        )
+        total_ckpt_idle = 0.0
+        for save in ir.checkpoint_profile.saves:
+            if tl_res.gpu_busy_intervals:
+                save.gpu_idle_us = max(
+                    0.0,
+                    save.dur_us - _interval_overlap_us(save.start_us, save.end_us, tl_res.gpu_busy_intervals),
+                )
+            elif sorted_gaps:
+                save.gpu_idle_us = _interval_overlap_us(save.start_us, save.end_us, sorted_gaps)
+            total_ckpt_idle += save.gpu_idle_us
+        ir.checkpoint_profile.total_gpu_idle_us = total_ckpt_idle
 
     if hta_res is not None:
         ir.critical_path = hta_res.critical_path

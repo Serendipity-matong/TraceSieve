@@ -1,6 +1,7 @@
 """Pluggable bottleneck detectors consuming TraceSieve's UnifiedTraceIR."""
 
 from .base import BaseDetector
+from .checkpoint import CheckpointOverheadDetector
 from .dataloader import DataLoaderStarvationDetector
 from .launch_overhead import LaunchOverheadDetector
 from .ragged_loop import RaggedLoopDetector
@@ -11,6 +12,7 @@ from .sync_drain import SyncDrainDetector
 DEFAULT_DETECTORS = [
     RaggedLoopDetector(),
     SyncDrainDetector(),
+    CheckpointOverheadDetector(),
     DataLoaderStarvationDetector(),
     LaunchOverheadDetector(),
     StragglerCommDetector(),
@@ -19,6 +21,7 @@ DEFAULT_DETECTORS = [
 
 __all__ = [
     "BaseDetector",
+    "CheckpointOverheadDetector",
     "DEFAULT_DETECTORS",
     "DataLoaderStarvationDetector",
     "LaunchOverheadDetector",

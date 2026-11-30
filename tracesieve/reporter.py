@@ -64,6 +64,26 @@ def render_markdown_report(report: DiagnosisReport) -> str:
         )
         lines.append("")
 
+    ckpt = ir.checkpoint_profile
+    if ckpt.save_count > 0:
+        step_note = (
+            f" across `{ckpt.profiled_step_count}` profiled iteration(s) (`{ckpt.saves_per_step_ratio:.2f}` saves/iter)"
+            if ckpt.profiled_step_count > 0
+            else ""
+        )
+        lines.extend(
+            [
+                "### Checkpoint Save Overhead",
+                "",
+                f"- **Checkpoint Saves**: `{ckpt.save_count}` save(s){step_note}",
+                f"- **Duration**: `{ckpt.min_save_us / 1e6:.2f}s` – `{ckpt.max_save_us / 1e6:.2f}s`/save "
+                f"(median `{ckpt.median_save_us / 1e6:.2f}s`, total `{ckpt.total_save_us / 1e6:.2f}s`)",
+                f"- **D2H Copy / File Write / GPU Idle**: D2H `{ckpt.total_d2h_us / 1000:.1f} ms` | "
+                f"Write `{ckpt.total_io_write_us / 1000:.1f} ms` | GPU idle `{ckpt.total_gpu_idle_us / 1e6:.2f}s`",
+                "",
+            ]
+        )
+
     dl = ir.dataloader_profile
     if dl.worker_batch_count > 0:
         slowest = dl.slowest_batch

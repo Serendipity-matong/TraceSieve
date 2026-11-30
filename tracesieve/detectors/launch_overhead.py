@@ -36,6 +36,7 @@ class LaunchOverheadDetector(BaseDetector):
         if total_us <= 0 or not ir.idle_gaps:
             return []
 
+        ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
         starved_gaps: List[IdleGapRecord] = []
         for g in ir.idle_gaps:
             if g.drain_type == "sync_drain" or g.sync_call_name is not None:
@@ -45,6 +46,8 @@ class LaunchOverheadDetector(BaseDetector):
             cov = (g.covering_cpu_op or "").lower()
             stk = (g.call_stack or "").lower()
             if "dataloader" in cov or "dataloader" in stk:
+                continue
+            if ckpt_spans and _overlaps_spans(g.start_us, g.end_us, ckpt_spans):
                 continue
             starved_gaps.append(g)
 
@@ -144,3 +147,15 @@ def _is_mostly_static_shapes(ir: UnifiedTraceIR) -> bool:
         o for o in repeated if o.unique_shape_count >= 3 and (o.unique_shape_count / o.call_count) >= 0.2
     ]
     return len(dynamic_ops) == 0
+
+
+def _overlaps_spans(start_us: float, end_us: float, spans: List[tuple[float, float]]) -> bool:
+    dur = end_us - start_us
+    if dur <= 0:
+        return False
+    ov = 0.0
+    for s, e in spans:
+        if e <= start_us or s >= end_us:
+            continue
+        ov += min(end_us, e) - max(start_us, s)
+    return ov >= 0.5 * dur

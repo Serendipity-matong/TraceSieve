@@ -166,6 +166,35 @@ class DataLoaderProfile(BaseModel):
     worker_batches: List[WorkerBatchRecord] = Field(default_factory=list)
 
 
+class CheckpointSaveRecord(BaseModel):
+    """Single model checkpoint save span observed on the training main process."""
+
+    start_us: float
+    end_us: float
+    dur_us: float
+    call_site: str = "<unknown>"
+    d2h_us: float = 0.0
+    io_write_us: float = 0.0
+    gpu_idle_us: float = 0.0
+    step_id: Optional[int] = None
+
+
+class CheckpointProfile(BaseModel):
+    """Aggregated model checkpoint save overhead across the analyzed window."""
+
+    save_count: int = 0
+    total_save_us: float = 0.0
+    min_save_us: float = 0.0
+    median_save_us: float = 0.0
+    max_save_us: float = 0.0
+    total_d2h_us: float = 0.0
+    total_io_write_us: float = 0.0
+    total_gpu_idle_us: float = 0.0
+    profiled_step_count: int = 0
+    saves_per_step_ratio: float = 0.0
+    saves: List[CheckpointSaveRecord] = Field(default_factory=list)
+
+
 class UnifiedTraceIR(BaseModel):
     """Canonical TraceSieve IR fusing HTA and TraceLens views of PyTorch traces."""
 
@@ -178,6 +207,7 @@ class UnifiedTraceIR(BaseModel):
     op_aggregates: List[OpAggregateRecord] = Field(default_factory=list)
     straggler_info: StragglerInfo = Field(default_factory=StragglerInfo)
     dataloader_profile: DataLoaderProfile = Field(default_factory=DataLoaderProfile)
+    checkpoint_profile: CheckpointProfile = Field(default_factory=CheckpointProfile)
     dataloader_wait_us: float = 0.0
     dataloader_cp_us: float = 0.0
     dataloader_call_count: int = 0
