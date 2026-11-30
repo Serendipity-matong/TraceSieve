@@ -64,35 +64,41 @@ def render_markdown_report(report: DiagnosisReport) -> str:
         )
         lines.append("")
 
-    sp = ir.spconv_profile
-    if sp.detected and sp.total_simt_kernel_count > 0:
+    cp_prof = ir.compute_path_profile
+    flagged_families = [
+        fam for fam in cp_prof.families if fam.total_scalar_simt_kernel_count > 0
+    ]
+    if flagged_families:
         lines.extend(
             [
-                "### spconv Execution Path Breakdown (FP32 SIMT vs. Total Op GPU Time)",
+                "### Compute Execution Path Breakdown (Scalar/SIMT vs. Total Linked Op GPU Time)",
                 "",
-                "| Direction | Total Linked spconv GPU | Matched FP32 SIMT Kernels | FP32 SIMT GPU Time | SIMT Share | Tensor Core GPU Time |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                "| Compute Family | Direction | Total Linked Op GPU | Matched Scalar/SIMT Kernels | Scalar/SIMT GPU Time | Scalar Share | Tensor Core GPU Time |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
-        for label, dp in (("Forward", sp.forward), ("Backward", sp.backward), ("Unknown", sp.unknown)):
-            if dp is None or dp.all_linked_kernel_count == 0:
-                continue
-            lines.append(
-                f"| `{label}` | `{dp.op_total_gpu_us / 1e6:.2f}s` (`{dp.all_linked_kernel_count}` kernels) "
-                f"| `{dp.simt_kernel_count}` | `{dp.simt_total_us / 1e6:.2f}s` "
-                f"| `{dp.simt_share_of_op_gpu_pct:.1f}%` | `{dp.tensor_core_total_us / 1e6:.2f}s` |"
-            )
-        lines.append("")
-        for label, dp in (("Forward", sp.forward), ("Backward", sp.backward), ("Unknown", sp.unknown)):
-            if dp is None or not dp.simt_kernels:
-                continue
-            lines.append(f"- **{label} Matched FP32 SIMT Kernels**:")
-            for k in dp.simt_kernels:
+        for fam in flagged_families[:4]:
+            for label, dp in (("Forward", fam.forward), ("Backward", fam.backward), ("Unknown", fam.unknown)):
+                if dp is None or dp.all_linked_kernel_count == 0:
+                    continue
                 lines.append(
-                    f"  - `{k.kernel_name}`: `{k.count}x`, total `{k.total_us / 1000:.2f} ms` (avg `{k.avg_us / 1000:.3f} ms`)"
+                    f"| `{fam.family}` ({fam.backend}) | `{label}` "
+                    f"| `{dp.op_total_gpu_us / 1e6:.2f}s` (`{dp.all_linked_kernel_count}` kernels) "
+                    f"| `{dp.scalar_simt_kernel_count}` | `{dp.scalar_simt_total_us / 1e6:.2f}s` "
+                    f"| `{dp.scalar_simt_share_of_op_gpu_pct:.1f}%` | `{dp.tensor_core_total_us / 1e6:.2f}s` |"
                 )
+        lines.append("")
+        for fam in flagged_families[:4]:
+            for label, dp in (("Forward", fam.forward), ("Backward", fam.backward), ("Unknown", fam.unknown)):
+                if dp is None or not dp.scalar_simt_kernels:
+                    continue
+                lines.append(f"- **`{fam.family}` {label} Matched Scalar/SIMT Kernels**:")
+                for k in dp.scalar_simt_kernels[:10]:
+                    lines.append(
+                        f"  - `{k.kernel_name}`: `{k.count}x`, total `{k.total_us / 1000:.2f} ms` (avg `{k.avg_us / 1000:.3f} ms`)"
+                    )
         lines.append(
-            "- *Note*: Kernel names identify the dispatched execution path (`Simt_f32` vs. Tensor Core); "
+            "- *Note*: Kernel names identify the dispatched execution path (scalar/SIMT vs. Tensor Core); "
             "actual Tensor Core utilization must be measured with hardware counters (e.g., Nsight Compute / `ncu`)."
         )
         lines.append("")

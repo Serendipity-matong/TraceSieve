@@ -98,6 +98,16 @@ class IdleGapRecord(BaseModel):
     cp_overlap_ratio: float = 0.0
 
 
+class KernelMatchStat(BaseModel):
+    """Per-kernel-name count, GPU duration, and inferred execution path summary."""
+
+    kernel_name: str
+    count: int = 0
+    total_us: float = 0.0
+    avg_us: float = 0.0
+    exec_path: str = "other"  # scalar_simt | tensor_core | other
+
+
 class OpAggregateRecord(BaseModel):
     """Per-(operator, call_site) aggregate linking CPU ops, Input Dims, and GPU kernels."""
 
@@ -114,6 +124,7 @@ class OpAggregateRecord(BaseModel):
     cp_ratio: float = 0.0
     bound_type: Optional[str] = None  # compute | memory | launch | unknown
     sample_kernels: List[str] = Field(default_factory=list)
+    kernel_breakdown: List[KernelMatchStat] = Field(default_factory=list)
 
 
 class StragglerInfo(BaseModel):
@@ -195,46 +206,49 @@ class CheckpointProfile(BaseModel):
     saves: List[CheckpointSaveRecord] = Field(default_factory=list)
 
 
-class KernelMatchStat(BaseModel):
-    """Per-kernel-name count and GPU duration summary."""
-
-    kernel_name: str
-    count: int = 0
-    total_us: float = 0.0
-    avg_us: float = 0.0
-
-
-class SpconvDirectionProfile(BaseModel):
-    """Kernel-level execution path breakdown for one spconv direction (forward/backward)."""
+class ComputeDirectionProfile(BaseModel):
+    """Kernel-level execution path breakdown for one direction (forward/backward/unknown) of a compute op family."""
 
     direction: str  # forward | backward | unknown
     op_names: List[str] = Field(default_factory=list)
     op_call_count: int = 0
-    op_total_gpu_us: float = 0.0  # ALL GPU kernels linked to spconv ops in this direction
+    op_total_gpu_us: float = 0.0  # ALL GPU kernels linked to ops in this family & direction
     all_linked_kernel_count: int = 0
-    simt_kernel_count: int = 0
-    simt_total_us: float = 0.0  # ONLY matched FP32 SIMT GPU kernels
-    simt_kernels: List[KernelMatchStat] = Field(default_factory=list)
+    scalar_simt_kernel_count: int = 0
+    scalar_simt_total_us: float = 0.0  # ONLY matched non-Tensor-Core scalar/SIMT compute kernels
+    scalar_simt_kernels: List[KernelMatchStat] = Field(default_factory=list)
     tensor_core_kernel_count: int = 0
     tensor_core_total_us: float = 0.0
     other_kernel_count: int = 0
     other_kernel_total_us: float = 0.0
 
     @property
-    def simt_share_of_op_gpu_pct(self) -> float:
-        return (self.simt_total_us / self.op_total_gpu_us * 100.0) if self.op_total_gpu_us > 0 else 0.0
+    def scalar_simt_share_of_op_gpu_pct(self) -> float:
+        return (self.scalar_simt_total_us / self.op_total_gpu_us * 100.0) if self.op_total_gpu_us > 0 else 0.0
 
 
-class SpconvProfile(BaseModel):
-    """Aggregated spconv / cumm execution-path profile across forward & backward."""
+class ComputeFamilyProfile(BaseModel):
+    """Unified forward + backward execution-path profile for a single compute operator family (e.g., gemm, conv, spconv)."""
 
-    detected: bool = False
-    forward: Optional[SpconvDirectionProfile] = None
-    backward: Optional[SpconvDirectionProfile] = None
-    unknown: Optional[SpconvDirectionProfile] = None
-    total_simt_kernel_count: int = 0
-    total_simt_us: float = 0.0
-    total_spconv_gpu_us: float = 0.0
+    family: str  # e.g. gemm | conv | spconv | attention | <normalized op root>
+    backend: str = "generic"  # cublas | cudnn | spconv | cutlass | sdpa | generic
+    forward: Optional[ComputeDirectionProfile] = None
+    backward: Optional[ComputeDirectionProfile] = None
+    unknown: Optional[ComputeDirectionProfile] = None
+    total_scalar_simt_kernel_count: int = 0
+    total_scalar_simt_us: float = 0.0
+    total_tensor_core_us: float = 0.0
+    total_family_gpu_us: float = 0.0
+    op_names: List[str] = Field(default_factory=list)
+
+
+class ComputePathProfile(BaseModel):
+    """Generic GPU compute execution-path breakdown across all operator families."""
+
+    families: List[ComputeFamilyProfile] = Field(default_factory=list)
+    total_scalar_simt_kernel_count: int = 0
+    total_scalar_simt_us: float = 0.0
+    total_tensor_core_us: float = 0.0
 
 
 class UnifiedTraceIR(BaseModel):
@@ -250,7 +264,7 @@ class UnifiedTraceIR(BaseModel):
     straggler_info: StragglerInfo = Field(default_factory=StragglerInfo)
     dataloader_profile: DataLoaderProfile = Field(default_factory=DataLoaderProfile)
     checkpoint_profile: CheckpointProfile = Field(default_factory=CheckpointProfile)
-    spconv_profile: SpconvProfile = Field(default_factory=SpconvProfile)
+    compute_path_profile: ComputePathProfile = Field(default_factory=ComputePathProfile)
     dataloader_wait_us: float = 0.0
     dataloader_cp_us: float = 0.0
     dataloader_call_count: int = 0

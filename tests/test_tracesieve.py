@@ -961,8 +961,8 @@ def test_detects_periodic_checkpoint_saves_separately(tmp_path: Path) -> None:
     assert "SPCONV_ALLOW_TF32" in md or "checkpoint" in md.lower()
 
 
-def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
-    """spconv forward & backward hitting cumm::conv::main::Simt_f32 must merge into ONE P0 finding with exact SIMT vs total op GPU stats."""
+def test_detects_generic_scalar_compute_path_across_backends(tmp_path: Path) -> None:
+    """Generic SCALAR_COMPUTE_PATH must detect & merge fwd+bwd scalar/SIMT kernels across both spconv AND standard cuBLAS/cuDNN ops."""
     events = []
     main_pid = 1000
     main_tid = 1000
@@ -971,8 +971,7 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
     t = 80_000_000.0
     corr = 5000
 
-    # Forward spconv ops: 20 calls; each launches 1 SIMT fprop kernel (75ms) + 1 aux indice kernel (25ms)
-    # => Forward total spconv GPU = 2.00s, Forward FP32 SIMT GPU = 1.50s (75.0%)
+    # --- Family 1: spconv fwd (2.00s total, 1.50s SIMT) + bwd (4.43s total, 3.20s SIMT) ---
     for _ in range(20):
         op_s = t
         events.append(
@@ -987,7 +986,6 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
                 "args": {"External id": corr},
             }
         )
-        # Launch 1: SIMT fprop
         events.append(
             {
                 "ph": "X",
@@ -1013,7 +1011,6 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
             }
         )
         corr += 1
-        # Launch 2: non-SIMT auxiliary indice/gather kernel
         events.append(
             {
                 "ph": "X",
@@ -1041,9 +1038,6 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
         corr += 1
         t += 101_000.0
 
-    # Backward spconv ops: 20 calls under autograd evaluate_function Backward;
-    # each launches 1 SIMT dgrad (90ms) + 1 SIMT wgrad (70ms) + 1 aux kernel (61.5ms)
-    # => Backward total spconv GPU = 4.43s, Backward FP32 SIMT GPU = 3.20s (72.2%)
     for _ in range(20):
         bwd_s = t
         events.append(
@@ -1057,7 +1051,6 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
                 "dur": 400.0,
             }
         )
-        # Inner op intentionally named `spconv::implicit_gemm` (without "backward") to verify enclosing stack attribution
         events.append(
             {
                 "ph": "X",
@@ -1101,44 +1094,102 @@ def test_detects_spconv_fp32_simt_fwd_and_bwd_merged_p0(tmp_path: Path) -> None:
             corr += 1
         t += 223_000.0
 
-    trace_file = tmp_path / "spconv_simt_fwd_bwd.json"
+    # --- Family 2: standard PyTorch cuBLAS GEMM fwd + bwd hitting FP32 SGEMM ---
+    for op_name, bwd_wrap in (("aten::addmm", False), ("aten::mm", True)):
+        for _ in range(10):
+            s0 = t
+            if bwd_wrap:
+                events.append(
+                    {
+                        "ph": "X",
+                        "cat": "cpu_op",
+                        "name": "autograd::engine::evaluate_function: AddmmBackward0",
+                        "pid": main_pid,
+                        "tid": main_tid,
+                        "ts": s0,
+                        "dur": 200.0,
+                    }
+                )
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "cpu_op",
+                    "name": op_name,
+                    "pid": main_pid,
+                    "tid": main_tid,
+                    "ts": s0 + 10.0,
+                    "dur": 100.0,
+                }
+            )
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "cuda_runtime",
+                    "name": "cudaLaunchKernel",
+                    "pid": main_pid,
+                    "tid": main_tid,
+                    "ts": s0 + 30.0,
+                    "dur": 20.0,
+                    "args": {"correlation": corr},
+                }
+            )
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "kernel",
+                    "name": "ampere_sgemm_128x64_tn",
+                    "pid": gpu_pid,
+                    "tid": stream,
+                    "ts": t + 60.0,
+                    "dur": 40_000.0,
+                    "args": {"correlation": corr, "stream": stream},
+                }
+            )
+            corr += 1
+            t += 42_000.0
+
+    trace_file = tmp_path / "generic_scalar_compute_paths.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
     report = analyze_trace(trace_file, use_hta=False)
-    sp = report.ir.spconv_profile
-    assert sp.detected is True
-    assert sp.forward is not None and sp.backward is not None
-    # Forward: 2.00s total spconv GPU, 1.50s exact SIMT GPU (20 kernels)
-    assert abs(sp.forward.op_total_gpu_us - 2_000_000.0) < 1e-3
-    assert abs(sp.forward.simt_total_us - 1_500_000.0) < 1e-3
-    assert sp.forward.simt_kernel_count == 20
-    assert len(sp.forward.simt_kernels) == 1
-    assert "Simt_f32" in sp.forward.simt_kernels[0].kernel_name
-    # Backward: 4.43s total spconv GPU, 3.20s exact SIMT GPU (40 kernels across dgrad + wgrad)
-    assert abs(sp.backward.op_total_gpu_us - 4_430_000.0) < 1e-3
-    assert abs(sp.backward.simt_total_us - 3_200_000.0) < 1e-3
-    assert sp.backward.simt_kernel_count == 40
-    assert len(sp.backward.simt_kernels) == 2
+    by_fam = {f.family: f for f in report.ir.compute_path_profile.families}
+    assert "spconv" in by_fam and "gemm" in by_fam
 
-    # Exactly ONE merged P0 SPCONV_FP32_SIMT finding, and NO duplicate spconv ROOFLINE_OP
-    sp_findings = [f for f in report.findings if f.category == "SPCONV_FP32_SIMT"]
-    assert len(sp_findings) == 1
-    sf = sp_findings[0]
-    assert sf.severity.value == "P0"
-    assert "forward & backward" in sf.title.lower()
-    assert any("SPCONV_ALLOW_TF32 = True" in r for r in sf.recommendations)
-    assert "hardware" in sf.evidence["measurement_caveat"].lower()
-    assert not any(
-        f.category == "ROOFLINE_OP" and "spconv" in f.title.lower()
-        for f in report.findings
-    )
+    # Verify spconv family: fwd 2.00s total / 1.50s scalar_simt; bwd 4.43s total / 3.20s scalar_simt
+    sp = by_fam["spconv"]
+    assert sp.forward is not None and sp.backward is not None
+    assert abs(sp.forward.op_total_gpu_us - 2_000_000.0) < 1e-3
+    assert abs(sp.forward.scalar_simt_total_us - 1_500_000.0) < 1e-3
+    assert sp.forward.scalar_simt_kernel_count == 20
+    assert abs(sp.backward.op_total_gpu_us - 4_430_000.0) < 1e-3
+    assert abs(sp.backward.scalar_simt_total_us - 3_200_000.0) < 1e-3
+    assert sp.backward.scalar_simt_kernel_count == 40
+
+    # Verify cuBLAS gemm family: fwd 0.40s + bwd 0.40s SGEMM merged under one `gemm` family!
+    gm = by_fam["gemm"]
+    assert gm.backend == "cublas"
+    assert gm.forward is not None and gm.backward is not None
+    assert abs(gm.forward.scalar_simt_total_us - 400_000.0) < 1e-3
+    assert abs(gm.backward.scalar_simt_total_us - 400_000.0) < 1e-3
+
+    # Findings: ONE merged P0 for spconv + ONE merged P0 for gemm; NO duplicate ROOFLINE_OP
+    sc_findings = [f for f in report.findings if f.category == "SCALAR_COMPUTE_PATH"]
+    assert len(sc_findings) == 2
+    sp_f = next(f for f in sc_findings if f.evidence["compute_family"] == "spconv")
+    gm_f = next(f for f in sc_findings if f.evidence["compute_family"] == "gemm")
+    assert sp_f.severity.value == "P0" and gm_f.severity.value == "P0"
+    assert "forward & backward" in sp_f.title.lower()
+    assert "forward & backward" in gm_f.title.lower()
+    assert any("SPCONV_ALLOW_TF32 = True" in r for r in sp_f.recommendations)
+    assert any("allow_tf32 = True" in r for r in gm_f.recommendations)
+    assert "hardware" in sp_f.evidence["measurement_caveat"].lower()
+    assert not any(f.category == "ROOFLINE_OP" for f in report.findings)
 
     md = render_markdown_report(report)
-    assert "### spconv Execution Path Breakdown" in md
+    assert "### Compute Execution Path Breakdown" in md
     assert "Simt_f32f32f32f32f32tnt_m64n64k8_fprop" in md
     assert "Simt_f32f32f32f32f32tnt_m64n64k8_dgrad" in md
-    assert "Simt_f32f32f32f32f32tnt_m64n64k8_wgrad" in md
-    assert "SPCONV_ALLOW_TF32 = True" in md
+    assert "ampere_sgemm_128x64_tn" in md
 
 
 def test_dataloader_partial_cp_window_guard() -> None:

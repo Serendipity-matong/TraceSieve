@@ -76,7 +76,7 @@ def analyze_trace(
         op_aggregates=tl_res.op_aggregates,
         dataloader_profile=tl_res.dataloader_profile,
         checkpoint_profile=tl_res.checkpoint_profile,
-        spconv_profile=tl_res.spconv_profile,
+        compute_path_profile=tl_res.compute_path_profile,
         dataloader_wait_us=tl_res.dataloader_wait_us,
         dataloader_call_count=tl_res.dataloader_call_count,
         warnings=list(tl_res.warnings),

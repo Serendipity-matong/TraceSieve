@@ -12,12 +12,13 @@ from ..loader import ensure_sibling_engines_on_path, load_raw_trace
 from ..schema import (
     CheckpointProfile,
     CheckpointSaveRecord,
+    ComputeDirectionProfile,
+    ComputeFamilyProfile,
+    ComputePathProfile,
     DataLoaderProfile,
     IdleGapRecord,
     KernelMatchStat,
     OpAggregateRecord,
-    SpconvDirectionProfile,
-    SpconvProfile,
     StepSummary,
     TraceCapabilities,
     WorkerBatchRecord,
@@ -35,7 +36,7 @@ class TraceLensAdapterResult:
     op_gpu_events: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = field(default_factory=dict)
     dataloader_profile: DataLoaderProfile = field(default_factory=DataLoaderProfile)
     checkpoint_profile: CheckpointProfile = field(default_factory=CheckpointProfile)
-    spconv_profile: SpconvProfile = field(default_factory=SpconvProfile)
+    compute_path_profile: ComputePathProfile = field(default_factory=ComputePathProfile)
     dataloader_wait_us: float = 0.0
     dataloader_call_count: int = 0
     dataloader_intervals: List[Tuple[float, float]] = field(default_factory=list)
@@ -127,10 +128,10 @@ def run_tracelens_analysis(
     data = raw_trace if raw_trace is not None else load_raw_trace(trace_path)
     events = data.get("traceEvents", [])
 
-    # Always scan raw events for DataLoader wait intervals, checkpoint saves, and spconv kernel paths
+    # Always scan raw events for DataLoader wait intervals, checkpoint saves, and compute execution paths
     _extract_dataloader_events(events, result)
     _extract_checkpoint_events(events, result)
-    _extract_spconv_profile(events, result)
+    _extract_compute_path_profile(events, result)
 
     if tl_ok:
         try:
@@ -281,6 +282,7 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
                 "total_kernel_launches": 0,
                 "bound_type": _infer_bound_type(op_name, op_cat),
                 "sample_kernels": set(),
+                "kernel_stats": defaultdict(lambda: [0, 0.0]),
                 "corrs": set(),
                 "gpu_events": [],
             }
@@ -293,25 +295,39 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
         g["total_gpu_us"] += gpu_us
         g["total_kernel_launches"] += k_count
 
-        # Collect child GPU kernel correlation IDs & names for Critical Path alignment
+        # Collect child GPU kernel correlation IDs & full kernel breakdown for Critical Path & execution-path inspection
         for gpu_uid in evt.get("gpu_events", []) or []:
             ge = tree.events_by_uid.get(gpu_uid)
             if not ge:
                 continue
             g_args = ge.get("args") or {}
             corr = int(g_args.get("correlation", g_args.get("External id", -1)) or -1)
+            gdur = float(ge.get("dur", 0.0) or 0.0)
+            gname = str(ge.get("name", ""))
             if corr > 0:
                 g["corrs"].add(corr)
-            g["gpu_events"].append(
-                (float(ge.get("ts", 0.0)), float(ge.get("dur", 0.0)), corr)
-            )
-            if len(g["sample_kernels"]) < 3:
-                g["sample_kernels"].add(str(ge.get("name", ""))[:80])
+            g["gpu_events"].append((float(ge.get("ts", 0.0)), gdur, corr))
+            if gname:
+                kstat = g["kernel_stats"][gname]
+                kstat[0] += 1
+                kstat[1] += gdur
+                if len(g["sample_kernels"]) < 3:
+                    g["sample_kernels"].add(gname[:80])
 
     for key, g in grouped.items():
         count = g["call_count"]
         mean_gpu = g["total_gpu_us"] / count if count > 0 else 0.0
         shapes_sorted = sorted(g["shapes"])
+        k_breakdown = [
+            KernelMatchStat(
+                kernel_name=kn,
+                count=cnt,
+                total_us=tot,
+                avg_us=(tot / cnt) if cnt > 0 else 0.0,
+                exec_path=_classify_compute_kernel_path(kn),
+            )
+            for kn, (cnt, tot) in sorted(g["kernel_stats"].items(), key=lambda x: -x[1][1])[:12]
+        ]
         result.op_aggregates.append(
             OpAggregateRecord(
                 op_name=g["op_name"],
@@ -325,6 +341,7 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
                 total_kernel_launches=g["total_kernel_launches"],
                 bound_type=g["bound_type"],
                 sample_kernels=sorted(g["sample_kernels"]),
+                kernel_breakdown=k_breakdown,
             )
         )
         result.op_correlations[key] = g["corrs"]
@@ -1017,26 +1034,6 @@ def _extract_checkpoint_events(events: List[Dict[str, Any]], result: TraceLensAd
     )
 
 
-_SPCONV_OP_MARKERS = (
-    "spconv",
-    "sparseconv",
-    "submconv",
-    "indiceconv",
-    "indice_conv",
-    "implicit_gemm",
-    "get_indice_pairs",
-    "cumm::conv",
-    "cumm::gemm",
-)
-_SPCONV_KERNEL_MARKERS = (
-    "cumm::conv::",
-    "cumm::gemm::",
-    "spconv",
-    "implicit_gemm",
-    "indice_conv",
-    "subm_conv",
-    "get_indice_pairs",
-)
 _BWD_MARKERS = (
     "backward",
     "bwd",
@@ -1046,30 +1043,48 @@ _BWD_MARKERS = (
     "kbwd",
     "autograd::engine::evaluate_function",
 )
-_TENSOR_CORE_MARKERS = (
+_TENSOR_CORE_KERNEL_MARKERS = (
     "tensorop",
-    "volta_",
-    "turing_",
-    "ampere_",
-    "hopper_",
-    "tf32",
+    "hmma",
+    "imma",
     "wmma",
     "mma_",
-    "_f16",
-    "_bf16",
-    "f16_",
-    "bf16_",
+    "xmma",
+    "tf32",
+    "s1688",
+    "s16816",
+    "h1688",
+    "h16816",
+    "h884",
+    "hgemm",
+    "bf16_gemm",
+    "fp8_gemm",
+    "e4m3",
+    "e5m2",
+    "flash_fwd",
+    "flash_bwd",
+    "fmha_cutlass",
+    "volta_h",
+    "turing_h",
+    "ampere_h",
+    "ampere_bf16",
+    "hopper_",
+    "wgmma",
+    "gmma",
 )
-
-
-def _is_spconv_op_name(name: str) -> bool:
-    low = name.lower()
-    return any(m in low for m in _SPCONV_OP_MARKERS)
-
-
-def _is_spconv_kernel_name(name: str) -> bool:
-    low = name.lower()
-    return any(m in low for m in _SPCONV_KERNEL_MARKERS)
+_SCALAR_SIMT_KERNEL_MARKERS = (
+    "simt",
+    "sgemm",
+    "scudnn",
+    "implicit_convolve_sgemm",
+    "convolve_sgemm",
+    "winograd_nonfused",
+    "dgrad_alg0_engine",
+    "wgrad_alg0_engine",
+    "dgrad2d_grouped_direct",
+)
+_BWD_SUFFIX_RE = re.compile(r"(?:_?backward\d*|functionbackward\d*|bwd\d*)$", re.IGNORECASE)
+_EVAL_FN_PREFIX_RE = re.compile(r"^autograd::engine::evaluate_function:\s*", re.IGNORECASE)
 
 
 def _is_backward_name(name: str) -> bool:
@@ -1077,24 +1092,50 @@ def _is_backward_name(name: str) -> bool:
     return any(m in low for m in _BWD_MARKERS)
 
 
-def _is_spconv_simt_f32_kernel(name: str) -> bool:
-    low = name.lower()
-    if not ("cumm::" in low or "spconv" in low):
-        return False
-    if "tf32" in low or "tensorop" in low:
-        return False
-    if "simt_f32" in low or "simtf32" in low:
-        return True
-    return "simt" in low and ("f32" in low or "float" in low)
+def _classify_compute_kernel_path(kname: str) -> str:
+    """Classify a GPU kernel into `scalar_simt`, `tensor_core`, or `other` using generic naming conventions."""
+    low = kname.lower()
+    if any(m in low for m in _TENSOR_CORE_KERNEL_MARKERS) and "simt" not in low:
+        return "tensor_core"
+    if any(m in low for m in _SCALAR_SIMT_KERNEL_MARKERS):
+        # Guard against Tensor Core kernels that happen to contain 'sgemm' alongside 'tf32'/'tensorop'/'xmma'
+        if any(tc in low for tc in ("tf32", "tensorop", "hmma", "wmma", "xmma", "s1688", "s16816")):
+            return "tensor_core"
+        return "scalar_simt"
+    return "other"
 
 
-def _is_spconv_tensor_core_kernel(name: str) -> bool:
-    low = name.lower()
-    if _is_spconv_simt_f32_kernel(name):
-        return False
-    if not ("cumm::" in low or "spconv" in low):
-        return False
-    return any(m in low for m in _TENSOR_CORE_MARKERS)
+def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, str]]:
+    """Map any compute CPU op / GPU kernel to a canonical (family, backend) pair shared by forward & backward."""
+    olow = op_name.lower()
+    klow = kname.lower()
+
+    if any(t in olow or t in klow for t in ("spconv", "sparseconv", "submconv", "indiceconv", "indice_conv", "implicit_gemm", "cumm::conv", "cumm::gemm")):
+        return ("spconv", "spconv")
+    if any(t in olow for t in ("scaled_dot_product_attention", "flash_attention", "efficient_attention", "sdpa")) or any(
+        t in klow for t in ("flash_fwd", "flash_bwd", "fmha")
+    ):
+        return ("attention", "sdpa")
+    if any(t in olow for t in ("convolution", "conv1d", "conv2d", "conv3d", "cudnn_conv", "miopen_conv")) or any(
+        t in klow for t in ("cudnn", "convolve_", "winograd", "dgrad", "wgrad", "fprop")
+    ):
+        return ("conv", "cudnn")
+    if any(
+        t in olow
+        for t in ("aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "aten::linear", "mmbackward", "addmmbackward", "bmmbackward")
+    ) or any(t in klow for t in ("sgemm", "hgemm", "gemm", "cublas")):
+        backend = "cutlass" if "cutlass" in klow else "cublas"
+        return ("gemm", backend)
+
+    # Generic fallback for custom compute ops hitting scalar_simt / tensor_core kernels
+    kpath = _classify_compute_kernel_path(kname)
+    if kpath in ("scalar_simt", "tensor_core"):
+        base = _EVAL_FN_PREFIX_RE.sub("", op_name).strip()
+        base = _BWD_SUFFIX_RE.sub("", base).strip(" :._")
+        fam = base if base else "custom_compute"
+        backend = "cutlass" if "cutlass" in klow else "generic"
+        return (fam, backend)
+    return None
 
 
 def _infer_kernel_direction(kname: str) -> str:
@@ -1106,15 +1147,15 @@ def _infer_kernel_direction(kname: str) -> str:
     return "unknown"
 
 
-def _extract_spconv_profile(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
-    """Scan all spconv-linked GPU kernels across forward & backward and separate SIMT vs. total GPU time."""
+def _extract_compute_path_profile(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
+    """Scan all GPU kernels linked to compute ops and break down scalar/SIMT vs. Tensor Core vs. total op GPU time."""
     main_pid = result.dataloader_profile.main_pid or _infer_main_pid(events)
 
-    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool, bool]]] = defaultdict(list)
+    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool]]] = defaultdict(list)
     launches_by_tid: Dict[Tuple[str, str], List[Tuple[float, int]]] = defaultdict(list)
-    ext_id_context: Dict[int, Tuple[bool, str, str]] = {}
+    ext_id_context: Dict[int, Tuple[str, str]] = {}
     gpu_kernels: List[Tuple[str, float, int, int]] = []
-    spconv_cpu_ops_by_dir: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
+    compute_cpu_ops: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
 
     for ev in events:
         if not isinstance(ev, dict) or ev.get("ph") != "X":
@@ -1146,19 +1187,18 @@ def _extract_spconv_profile(events: List[Dict[str, Any]], result: TraceLensAdapt
             continue
 
         if cat in ("cpu_op", "user_annotation", "python_function"):
-            is_sp = _is_spconv_op_name(name)
             is_bwd = _is_backward_name(name)
             is_cpu_op = cat == "cpu_op"
-            scopes_by_tid[(pid, tid)].append((ts, end, name, is_sp, is_bwd, is_cpu_op))
+            scopes_by_tid[(pid, tid)].append((ts, end, name, is_bwd, is_cpu_op))
             ext_id = int(args.get("External id", -1) or -1)
-            if ext_id > 0 and is_sp:
-                ext_id_context[ext_id] = (True, name, "backward" if is_bwd else "forward")
+            if ext_id > 0 and is_cpu_op:
+                ext_id_context[ext_id] = (name, "backward" if is_bwd else "forward")
 
     if not gpu_kernels:
         return
 
     # Two-pointer per-thread sweep mapping each launch correlation ID to its active CPU scope stack
-    corr_context: Dict[int, Tuple[bool, str, str]] = {}
+    corr_context: Dict[int, Tuple[str, str]] = {}
     for key, launches in launches_by_tid.items():
         scopes = scopes_by_tid.get(key, [])
         if not scopes:
@@ -1166,7 +1206,7 @@ def _extract_spconv_profile(events: List[Dict[str, Any]], result: TraceLensAdapt
         scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
         launches.sort(key=lambda x: x[0])
 
-        active: List[Tuple[float, float, str, bool, bool, bool]] = []
+        active: List[Tuple[float, float, str, bool, bool]] = []
         si = 0
         ns = len(scopes)
         for rts, corr in launches:
@@ -1180,134 +1220,156 @@ def _extract_spconv_profile(events: List[Dict[str, Any]], result: TraceLensAdapt
             if not active:
                 continue
 
-            has_sp = any(sc[3] for sc in active)
-            has_bwd = any(sc[4] for sc in active)
-            sp_op = ""
-            if has_sp:
-                # Prefer innermost spconv cpu_op, else innermost spconv scope
-                sp_cpu = [sc[2] for sc in active if sc[3] and sc[5]]
-                sp_any = [sc[2] for sc in active if sc[3]]
-                sp_op = sp_cpu[-1] if sp_cpu else sp_any[-1]
-            else:
-                cpu_names = [sc[2] for sc in active if sc[5]]
-                sp_op = cpu_names[-1] if cpu_names else active[-1][2]
+            has_bwd = any(sc[3] for sc in active)
+            # Prefer innermost compute-family cpu_op if present, else innermost cpu_op, else innermost scope
+            cpu_ops_active = [sc[2] for sc in active if sc[4]]
+            chosen_op = ""
+            for cand in reversed(cpu_ops_active):
+                if _classify_compute_family(cand, "") is not None:
+                    chosen_op = cand
+                    break
+            if not chosen_op:
+                chosen_op = cpu_ops_active[-1] if cpu_ops_active else active[-1][2]
             direction = "backward" if has_bwd else "forward"
-            corr_context[corr] = (has_sp, sp_op, direction)
+            corr_context[corr] = (chosen_op, direction)
 
-    # Also track outermost spconv CPU ops per direction for op_call_count
+    # Track outermost compute CPU ops per (family, direction) for op_call_count
     for key, scopes in scopes_by_tid.items():
         scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
         active_bwd_end = -1.0
-        for s, e, name, is_sp, is_bwd, is_cpu_op in scopes:
+        for s, e, name, is_bwd, is_cpu_op in scopes:
             if is_bwd and e > active_bwd_end:
                 active_bwd_end = e
-            if is_sp and is_cpu_op:
-                d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
-                spconv_cpu_ops_by_dir[d].append((s, e, name))
+            if is_cpu_op:
+                fam_info = _classify_compute_family(name, "")
+                if fam_info is not None:
+                    d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
+                    compute_cpu_ops[(fam_info[0], d)].append((s, e))
 
-    # Aggregate all spconv-associated GPU kernels by direction
-    dir_stats: Dict[str, Dict[str, Any]] = {}
+    # Aggregate all compute-family GPU kernels by (family, direction)
+    fam_buckets: Dict[str, Dict[str, Any]] = {}
     for kname, kdur, corr, ext_id in gpu_kernels:
         ctx = corr_context.get(corr) if corr > 0 else None
         if ctx is None and ext_id > 0:
             ctx = ext_id_context.get(ext_id)
 
-        is_sp_op = bool(ctx and ctx[0])
-        is_sp_kern = _is_spconv_kernel_name(kname)
-        if not (is_sp_op or is_sp_kern):
+        op_name = ctx[0] if ctx else ""
+        fam_info = _classify_compute_family(op_name, kname)
+        if fam_info is None:
             continue
+        family, backend = fam_info
 
-        # Direction: enclosing autograd/CPU scope first, refined by kernel name if unknown
         kdir = _infer_kernel_direction(kname)
-        if ctx and ctx[2] in ("forward", "backward"):
-            direction = ctx[2]
-            # If kernel name explicitly proves backward (dgrad/wgrad) while CPU scope didn't say backward, trust backward
+        if ctx and ctx[1] in ("forward", "backward"):
+            direction = ctx[1]
             if direction == "forward" and kdir == "backward":
                 direction = "backward"
         else:
             direction = kdir
 
-        bucket = dir_stats.get(direction)
-        if bucket is None:
-            bucket = {
+        fb = fam_buckets.get(family)
+        if fb is None:
+            fb = {"backend": backend, "dirs": {}, "op_names": set()}
+            fam_buckets[family] = fb
+        elif fb["backend"] == "generic" and backend != "generic":
+            fb["backend"] = backend
+
+        db = fb["dirs"].get(direction)
+        if db is None:
+            db = {
                 "op_names": set(),
                 "op_total_gpu_us": 0.0,
                 "all_linked_kernel_count": 0,
-                "simt_kernel_count": 0,
-                "simt_total_us": 0.0,
-                "simt_by_name": defaultdict(lambda: [0, 0.0]),
+                "scalar_kernel_count": 0,
+                "scalar_total_us": 0.0,
+                "scalar_by_name": defaultdict(lambda: [0, 0.0]),
                 "tc_kernel_count": 0,
                 "tc_total_us": 0.0,
                 "other_kernel_count": 0,
                 "other_total_us": 0.0,
             }
-            dir_stats[direction] = bucket
+            fb["dirs"][direction] = db
 
-        if ctx and ctx[0] and ctx[1]:
-            bucket["op_names"].add(ctx[1])
-        bucket["op_total_gpu_us"] += kdur
-        bucket["all_linked_kernel_count"] += 1
+        if op_name:
+            db["op_names"].add(op_name)
+            fb["op_names"].add(op_name)
+        db["op_total_gpu_us"] += kdur
+        db["all_linked_kernel_count"] += 1
 
-        if _is_spconv_simt_f32_kernel(kname):
-            bucket["simt_kernel_count"] += 1
-            bucket["simt_total_us"] += kdur
-            entry = bucket["simt_by_name"][kname]
+        kpath = _classify_compute_kernel_path(kname)
+        if kpath == "scalar_simt":
+            db["scalar_kernel_count"] += 1
+            db["scalar_total_us"] += kdur
+            entry = db["scalar_by_name"][kname]
             entry[0] += 1
             entry[1] += kdur
-        elif _is_spconv_tensor_core_kernel(kname):
-            bucket["tc_kernel_count"] += 1
-            bucket["tc_total_us"] += kdur
+        elif kpath == "tensor_core":
+            db["tc_kernel_count"] += 1
+            db["tc_total_us"] += kdur
         else:
-            bucket["other_kernel_count"] += 1
-            bucket["other_total_us"] += kdur
+            db["other_kernel_count"] += 1
+            db["other_total_us"] += kdur
 
-    if not dir_stats:
+    if not fam_buckets:
         return
 
-    def _build_dir_profile(d: str) -> Optional[SpconvDirectionProfile]:
-        b = dir_stats.get(d)
-        if b is None:
-            return None
-        simt_list = [
-            KernelMatchStat(
-                kernel_name=kn,
-                count=cnt,
-                total_us=tot,
-                avg_us=(tot / cnt) if cnt > 0 else 0.0,
+    families: List[ComputeFamilyProfile] = []
+    for family, fb in fam_buckets.items():
+        dir_profiles: Dict[str, Optional[ComputeDirectionProfile]] = {}
+        for d in ("forward", "backward", "unknown"):
+            db = fb["dirs"].get(d)
+            if db is None:
+                dir_profiles[d] = None
+                continue
+            scalar_list = [
+                KernelMatchStat(
+                    kernel_name=kn,
+                    count=cnt,
+                    total_us=tot,
+                    avg_us=(tot / cnt) if cnt > 0 else 0.0,
+                    exec_path="scalar_simt",
+                )
+                for kn, (cnt, tot) in sorted(db["scalar_by_name"].items(), key=lambda x: -x[1][1])
+            ]
+            raw_ops = compute_cpu_ops.get((family, d), [])
+            op_call_count = len(_keep_outermost_intervals(raw_ops))
+            dir_profiles[d] = ComputeDirectionProfile(
+                direction=d,
+                op_names=sorted(db["op_names"]),
+                op_call_count=op_call_count,
+                op_total_gpu_us=db["op_total_gpu_us"],
+                all_linked_kernel_count=db["all_linked_kernel_count"],
+                scalar_simt_kernel_count=db["scalar_kernel_count"],
+                scalar_simt_total_us=db["scalar_total_us"],
+                scalar_simt_kernels=scalar_list,
+                tensor_core_kernel_count=db["tc_kernel_count"],
+                tensor_core_total_us=db["tc_total_us"],
+                other_kernel_count=db["other_kernel_count"],
+                other_kernel_total_us=db["other_total_us"],
             )
-            for kn, (cnt, tot) in sorted(b["simt_by_name"].items(), key=lambda x: -x[1][1])
-        ]
-        # Dedup nested spconv CPU ops for op_call_count
-        raw_ops = [(s, e) for s, e, _n in spconv_cpu_ops_by_dir.get(d, [])]
-        op_call_count = len(_keep_outermost_intervals(raw_ops))
-        return SpconvDirectionProfile(
-            direction=d,
-            op_names=sorted(b["op_names"]),
-            op_call_count=op_call_count,
-            op_total_gpu_us=b["op_total_gpu_us"],
-            all_linked_kernel_count=b["all_linked_kernel_count"],
-            simt_kernel_count=b["simt_kernel_count"],
-            simt_total_us=b["simt_total_us"],
-            simt_kernels=simt_list,
-            tensor_core_kernel_count=b["tc_kernel_count"],
-            tensor_core_total_us=b["tc_total_us"],
-            other_kernel_count=b["other_kernel_count"],
-            other_kernel_total_us=b["other_total_us"],
+
+        parts = [p for p in dir_profiles.values() if p is not None]
+        families.append(
+            ComputeFamilyProfile(
+                family=family,
+                backend=fb["backend"],
+                forward=dir_profiles["forward"],
+                backward=dir_profiles["backward"],
+                unknown=dir_profiles["unknown"],
+                total_scalar_simt_kernel_count=sum(p.scalar_simt_kernel_count for p in parts),
+                total_scalar_simt_us=sum(p.scalar_simt_total_us for p in parts),
+                total_tensor_core_us=sum(p.tensor_core_total_us for p in parts),
+                total_family_gpu_us=sum(p.op_total_gpu_us for p in parts),
+                op_names=sorted(fb["op_names"]),
+            )
         )
 
-    fwd_p = _build_dir_profile("forward")
-    bwd_p = _build_dir_profile("backward")
-    unk_p = _build_dir_profile("unknown")
-    parts = [p for p in (fwd_p, bwd_p, unk_p) if p is not None]
-
-    result.spconv_profile = SpconvProfile(
-        detected=True,
-        forward=fwd_p,
-        backward=bwd_p,
-        unknown=unk_p,
-        total_simt_kernel_count=sum(p.simt_kernel_count for p in parts),
-        total_simt_us=sum(p.simt_total_us for p in parts),
-        total_spconv_gpu_us=sum(p.op_total_gpu_us for p in parts),
+    families.sort(key=lambda f: (f.total_scalar_simt_us, f.total_family_gpu_us), reverse=True)
+    result.compute_path_profile = ComputePathProfile(
+        families=families,
+        total_scalar_simt_kernel_count=sum(f.total_scalar_simt_kernel_count for f in families),
+        total_scalar_simt_us=sum(f.total_scalar_simt_us for f in families),
+        total_tensor_core_us=sum(f.total_tensor_core_us for f in families),
     )
 
 
@@ -1450,6 +1512,7 @@ def _run_pure_json_fallback(events: List[Dict[str, Any]], result: TraceLensAdapt
                 "total_kernel_launches": 0,
                 "bound_type": _infer_bound_type(op_name, ""),
                 "sample_kernels": set(),
+                "kernel_stats": defaultdict(lambda: [0, 0.0]),
                 "corrs": set(),
                 "gpu_events": [],
             }
@@ -1464,12 +1527,26 @@ def _run_pure_json_fallback(events: List[Dict[str, Any]], result: TraceLensAdapt
             if corr > 0:
                 g["corrs"].add(corr)
             g["gpu_events"].append((gts, gdur, corr))
-            if len(g["sample_kernels"]) < 3:
-                g["sample_kernels"].add(gname[:80])
+            if gname:
+                kstat = g["kernel_stats"][gname]
+                kstat[0] += 1
+                kstat[1] += gdur
+                if len(g["sample_kernels"]) < 3:
+                    g["sample_kernels"].add(gname[:80])
 
     for key, g in grouped.items():
         count = g["call_count"]
         shapes_sorted = sorted(g["shapes"])
+        k_breakdown = [
+            KernelMatchStat(
+                kernel_name=kn,
+                count=cnt,
+                total_us=tot,
+                avg_us=(tot / cnt) if cnt > 0 else 0.0,
+                exec_path=_classify_compute_kernel_path(kn),
+            )
+            for kn, (cnt, tot) in sorted(g["kernel_stats"].items(), key=lambda x: -x[1][1])[:12]
+        ]
         result.op_aggregates.append(
             OpAggregateRecord(
                 op_name=g["op_name"],
@@ -1483,6 +1560,7 @@ def _run_pure_json_fallback(events: List[Dict[str, Any]], result: TraceLensAdapt
                 total_kernel_launches=g["total_kernel_launches"],
                 bound_type=g["bound_type"],
                 sample_kernels=sorted(g["sample_kernels"]),
+                kernel_breakdown=k_breakdown,
             )
         )
         result.op_correlations[key] = g["corrs"]

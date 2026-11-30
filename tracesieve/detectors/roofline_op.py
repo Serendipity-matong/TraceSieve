@@ -17,11 +17,26 @@ class RooflineOpDetector(BaseDetector):
             return []
 
         cp_active = ir.critical_path.succeeded
-        spconv_claimed = ir.spconv_profile.total_simt_kernel_count > 0
+        claimed_ops = {
+            op_name
+            for fam in ir.compute_path_profile.families
+            if fam.total_scalar_simt_kernel_count > 0
+            and (fam.total_scalar_simt_us >= 50_000.0 or (total_us > 0 and fam.total_scalar_simt_us / total_us >= 0.05 and fam.total_scalar_simt_us >= 5_000.0))
+            for op_name in fam.op_names
+        }
+        claimed_kernels = {
+            k.kernel_name
+            for fam in ir.compute_path_profile.families
+            if fam.total_scalar_simt_kernel_count > 0
+            and (fam.total_scalar_simt_us >= 50_000.0 or (total_us > 0 and fam.total_scalar_simt_us / total_us >= 0.05 and fam.total_scalar_simt_us >= 5_000.0))
+            for dp in (fam.forward, fam.backward, fam.unknown)
+            if dp is not None
+            for k in dp.scalar_simt_kernels
+        }
         scored = []
         for op in ir.op_aggregates:
-            # Avoid duplicating spconv forward/backward ops already merged into SPCONV_FP32_SIMT
-            if spconv_claimed and _is_spconv_aggregate(op.op_name, op.sample_kernels):
+            # Avoid duplicating ops already merged into SCALAR_COMPUTE_PATH
+            if op.op_name in claimed_ops or any(k.kernel_name in claimed_kernels for k in op.kernel_breakdown):
                 continue
             # Skip non-critical-path ops when HTA Critical Path succeeded and proved they are hidden
             if cp_active and op.cp_gpu_us <= 0 and op.total_gpu_us > 0:
@@ -75,6 +90,15 @@ class RooflineOpDetector(BaseDetector):
                         "total_gpu_ms": round(op.total_gpu_us / 1000.0, 2),
                         "cp_gpu_ms": round(op.cp_gpu_us / 1000.0, 2),
                         "sample_kernels": op.sample_kernels,
+                        "kernel_breakdown": [
+                            {
+                                "kernel_name": k.kernel_name,
+                                "count": k.count,
+                                "total_ms": round(k.total_us / 1000.0, 2),
+                                "exec_path": k.exec_path,
+                            }
+                            for k in op.kernel_breakdown[:6]
+                        ],
                     },
                     root_cause=(
                         f"Dominant `{op.bound_type or 'GPU'}` operator accounts for a large fraction of "
@@ -85,14 +109,3 @@ class RooflineOpDetector(BaseDetector):
                 )
             )
         return findings
-
-
-def _is_spconv_aggregate(op_name: str, sample_kernels: List[str]) -> bool:
-    low = op_name.lower()
-    if any(k in low for k in ("spconv", "sparseconv", "submconv", "indice_conv", "implicit_gemm")):
-        return True
-    for kn in sample_kernels:
-        klow = kn.lower()
-        if "cumm::conv" in klow or "cumm::gemm" in klow or "simt_f32" in klow or "spconv" in klow:
-            return True
-    return False
