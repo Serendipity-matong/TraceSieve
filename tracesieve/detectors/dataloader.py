@@ -42,10 +42,18 @@ class DataLoaderStarvationDetector(BaseDetector):
             if g.on_critical_path and _is_main_dl_gap(g.covering_cpu_op, g.call_stack)
         )
 
-        # Effective main-thread starvation time
-        wait_us = max(dl_idle_us, min(ir.dataloader_wait_us, ir.step_summary.true_idle_us))
+        # Effective main-thread GPU starvation time:
+        # Prefer exact geometric GPU-idle overlap computed on deduplicated main wait intervals
+        # (never inflated by outer `__next__` wrappers or total wait when GPU was busy).
+        if dl.main_gpu_idle_us is not None:
+            wait_us = dl.main_gpu_idle_us
+        elif ir.idle_gaps:
+            wait_us = dl_idle_us
+        else:
+            wait_us = min(ir.dataloader_wait_us, ir.step_summary.true_idle_us)
+
         share = wait_us / total_us
-        # Require meaningful main-thread starvation (>= 5% of window and >= 1ms, or >= 15ms absolute)
+        # Require meaningful main-thread GPU starvation (>= 5% of window and >= 1ms, or >= 15ms absolute)
         if not ((share >= 0.05 and wait_us >= 1000.0) or wait_us >= 15_000.0):
             return None
 
@@ -132,10 +140,15 @@ class DataLoaderStarvationDetector(BaseDetector):
         # Steady-state per-step pipeline risk if prefetch drains (amortized across workers)
         est_gain_ms = round((dl.worker_fetch_median_us / num_workers) / 1000.0, 2)
 
+        gpu_idle_note = (
+            f", actual GPU idle overlap {dl.main_gpu_idle_us/1000:.2f}ms"
+            if dl.main_gpu_idle_us is not None
+            else ""
+        )
         main_note = (
-            f"main-thread wait was already observed ({dl.main_wait_us/1000:.2f}ms across {dl.main_wait_count} batches)"
+            f"main-thread wait was already observed ({dl.main_wait_us/1000:.2f}ms across {dl.main_wait_count} batches{gpu_idle_note})"
             if main_starved
-            else f"main-thread batch fetch was fast during this window ({dl.main_wait_us/1000:.2f}ms across {dl.main_wait_count} batches, masked by prefetch)"
+            else f"main-thread batch fetch was fast during this window ({dl.main_wait_us/1000:.2f}ms across {dl.main_wait_count} batches{gpu_idle_note}, masked by prefetch)"
         )
 
         slowest_desc = ""
@@ -149,8 +162,12 @@ class DataLoaderStarvationDetector(BaseDetector):
                 slowest_desc += (
                     f" (`get_data_info`: {slowest.get_data_info_us/1e6:.2f}s / {slowest.get_data_info_pct:.1f}%)"
                 )
-            if slowest.top_inner_op and slowest.top_inner_us > 0:
-                slowest_desc += f", dominated by `{slowest.top_inner_op}` ({slowest.top_inner_us/1e6:.2f}s)"
+            if slowest.hotspot_chain:
+                slowest_desc += f", hotspot chain: `{slowest.hotspot_chain}`"
+                if slowest.top_inner_us > 0:
+                    slowest_desc += f" (leaf self-time: {slowest.top_inner_us/1e6:.2f}s)"
+            elif slowest.top_inner_op and slowest.top_inner_us > 0:
+                slowest_desc += f", dominated by `{slowest.top_inner_op}` ({slowest.top_inner_us/1e6:.2f}s self)"
             slowest_desc += "."
 
             slowest_ev = {
@@ -162,7 +179,8 @@ class DataLoaderStarvationDetector(BaseDetector):
                 "collate_ms": round(slowest.collate_us / 1000.0, 2),
                 "io_read_s": round(slowest.io_read_us / 1e6, 2),
                 "top_inner_op": slowest.top_inner_op,
-                "top_inner_s": round(slowest.top_inner_us / 1e6, 2),
+                "top_inner_self_s": round(slowest.top_inner_us / 1e6, 2),
+                "hotspot_chain": slowest.hotspot_chain,
             }
 
         gdi_range_str = (
@@ -195,6 +213,7 @@ class DataLoaderStarvationDetector(BaseDetector):
                 "main_pid": dl.main_pid,
                 "main_wait_count": dl.main_wait_count,
                 "main_wait_ms": round(dl.main_wait_us / 1000.0, 2),
+                "main_gpu_idle_ms": round((dl.main_gpu_idle_us or 0.0) / 1000.0, 2),
                 "worker_count": len(dl.worker_pids),
                 "worker_pids": dl.worker_pids,
                 "worker_batch_count": dl.worker_batch_count,

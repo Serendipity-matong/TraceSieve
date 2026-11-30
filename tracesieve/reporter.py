@@ -71,7 +71,12 @@ def render_markdown_report(report: DiagnosisReport) -> str:
             [
                 "### DataLoader Main vs. Worker Breakdown",
                 "",
-                f"- **Main-Process Wait (deduped)**: `{dl.main_wait_count}` batch(es), `{dl.main_wait_us / 1000:.2f} ms`",
+                f"- **Main-Process Wait (deduped)**: `{dl.main_wait_count}` batch(es), `{dl.main_wait_us / 1000:.2f} ms`"
+                + (
+                    f" (actual GPU idle overlap: `{dl.main_gpu_idle_us / 1000:.2f} ms`)"
+                    if dl.main_gpu_idle_us is not None
+                    else ""
+                ),
                 f"- **Worker Batch Fetch ({len(dl.worker_pids)} worker(s), {dl.worker_batch_count} batch(es))**: "
                 f"`{dl.worker_fetch_min_us / 1e6:.2f}s` – `{dl.worker_fetch_max_us / 1e6:.2f}s` "
                 f"(median `{dl.worker_fetch_median_us / 1e6:.2f}s`)",
@@ -86,8 +91,10 @@ def render_markdown_report(report: DiagnosisReport) -> str:
             detail = f"- **Slowest Worker Batch**: `{bid_label}` (`{slowest.worker_pid}`) = `{slowest.fetch_us / 1e6:.2f}s`"
             if slowest.get_data_info_us > 0:
                 detail += f" | `get_data_info`: `{slowest.get_data_info_us / 1e6:.2f}s` ({slowest.get_data_info_pct:.1f}%)"
-            if slowest.top_inner_op and slowest.top_inner_us > 0:
-                detail += f" | top inner: `{slowest.top_inner_op}` (`{slowest.top_inner_us / 1e6:.2f}s`)"
+            if slowest.hotspot_chain:
+                detail += f" | hotspot chain: `{slowest.hotspot_chain}` (`{slowest.top_inner_us / 1e6:.2f}s` self)"
+            elif slowest.top_inner_op and slowest.top_inner_us > 0:
+                detail += f" | top inner: `{slowest.top_inner_op}` (`{slowest.top_inner_us / 1e6:.2f}s` self)"
             lines.append(detail)
         lines.append("")
 

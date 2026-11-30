@@ -80,6 +80,21 @@ def analyze_trace(
         warnings=list(tl_res.warnings),
     )
 
+    # Compute exact GPU-idle time during main-process DataLoader waits:
+    # For each main wait [s, e], idle_during_wait = (e - s) - overlap([s, e], gpu_busy_intervals).
+    # This handles both mid-step overlaps with busy GPU kernels AND leading waits before the first kernel.
+    if tl_res.dataloader_intervals:
+        if tl_res.gpu_busy_intervals:
+            ir.dataloader_profile.main_gpu_idle_us = sum(
+                max(0.0, (e - s) - _interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
+                for s, e in tl_res.dataloader_intervals
+            )
+        elif ir.idle_gaps:
+            sorted_gaps = sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
+            ir.dataloader_profile.main_gpu_idle_us = sum(
+                _interval_overlap_us(s, e, sorted_gaps) for s, e in tl_res.dataloader_intervals
+            )
+
     if hta_res is not None:
         ir.critical_path = hta_res.critical_path
         ir.straggler_info = hta_res.straggler_info

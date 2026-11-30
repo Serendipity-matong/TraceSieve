@@ -137,7 +137,8 @@ class WorkerBatchRecord(BaseModel):
     collate_us: float = 0.0
     io_read_us: float = 0.0
     top_inner_op: Optional[str] = None
-    top_inner_us: float = 0.0
+    top_inner_us: float = 0.0  # self-time (exclusive) of hottest leaf op
+    hotspot_chain: Optional[str] = None  # e.g. dataset/get_data_info -> read_json -> BufferedReader.read
 
     @property
     def get_data_info_pct(self) -> float:
@@ -151,6 +152,7 @@ class DataLoaderProfile(BaseModel):
     worker_pids: List[str] = Field(default_factory=list)
     main_wait_count: int = 0
     main_wait_us: float = 0.0
+    main_gpu_idle_us: Optional[float] = None  # exact GPU-idle time during deduped main waits
     main_wait_batch_ids: List[int] = Field(default_factory=list)
     worker_batch_count: int = 0
     worker_fetch_min_us: float = 0.0
