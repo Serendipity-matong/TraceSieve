@@ -67,6 +67,25 @@ _WORKER_BOILERPLATE_MARKERS = (
     "runpy.py",
     "<module>",
 )
+_NON_DATA_IO_MARKERS = (
+    "logging/",
+    "logging\\",
+    "queuelistener",
+    "queuehandler",
+    "loguru",
+    "tensorboard",
+    "wandb",
+    "multiprocessing/connection.py",
+    "multiprocessing/queues.py",
+    "multiprocessing/synchronize.py",
+    "multiprocessing/resource_tracker.py",
+    "queue.py",
+    "selectors.py",
+    "socket.py",
+    "recv_bytes",
+    "_recv_bytes",
+    "grpc",
+)
 
 _SYNC_CALL_NAMES = {
     "cudaDeviceSynchronize",
@@ -472,16 +491,27 @@ def _is_worker_boilerplate(name: str) -> bool:
     return any(m in low for m in _WORKER_BOILERPLATE_MARKERS)
 
 
+def _is_non_data_io_frame(name: str) -> bool:
+    """Identify logging / IPC / queue-listener frames whose `read()` calls are NOT dataset file I/O."""
+    low = name.lower()
+    return any(m in low for m in _NON_DATA_IO_MARKERS)
+
+
 def _compute_batch_self_time_and_chain(
     tid_events: List[Tuple[str, float, float, str]],
     batch_start: float,
     batch_end: float,
+    target_tids: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, float], Dict[str, float], float, Optional[str], float, Optional[str]]:
     """Compute exclusive (self) time per inner op and trace the hottest leaf's call chain.
 
     Uses a per-thread O(N log N) nesting-stack sweep so thread entrypoints like
     `threading._bootstrap` get ~0 self-time while true leaf hotspots (e.g. `BufferedReader.read`)
     rank #1 and retain their call chain (`dataset/get_data_info -> read_json -> BufferedReader.read`).
+
+    When `target_tids` is provided and has non-boilerplate events inside `[batch_start, batch_end]`,
+    analysis is strictly scoped to those fetch/get_data_info thread(s) so background logging or
+    queue-listener threads in the same worker PID cannot pollute data-loading hotspots.
     """
     by_tid: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
     for tid, s, e, name in tid_events:
@@ -489,6 +519,21 @@ def _compute_batch_self_time_and_chain(
         ce = min(batch_end, e)
         if ce > cs:
             by_tid[tid].append((cs, ce, name))
+
+    if target_tids:
+        matched_tids = {
+            tid: evs
+            for tid, evs in by_tid.items()
+            if tid in target_tids
+            and any(
+                not _is_worker_boilerplate(n)
+                and not _is_worker_fetch_name(n)
+                and not _is_non_data_io_frame(n)
+                for _s, _e, n in evs
+            )
+        }
+        if matched_tids:
+            by_tid = matched_tids
 
     self_totals: Dict[str, float] = defaultdict(float)
     incl_totals: Dict[str, float] = defaultdict(float)
@@ -502,19 +547,26 @@ def _compute_batch_self_time_and_chain(
         n = len(evs)
         parents: List[int] = [-1] * n
         direct_children: List[List[Tuple[float, float]]] = [[] for _ in range(n)]
+        is_non_data_io: List[bool] = [False] * n
         stack: List[int] = []
 
-        for i, (s, e, _name) in enumerate(evs):
+        for i, (s, e, name) in enumerate(evs):
             while stack and evs[stack[-1]][1] <= s + 0.5:
                 stack.pop()
             if stack:
                 p_idx = stack[-1]
                 parents[i] = p_idx
                 direct_children[p_idx].append((s, e))
+                is_non_data_io[i] = is_non_data_io[p_idx] or _is_non_data_io_frame(name)
+            else:
+                is_non_data_io[i] = _is_non_data_io_frame(name)
             stack.append(i)
 
         # Compute exclusive (self) time for every event on this thread
         for i, (s, e, name) in enumerate(evs):
+            if is_non_data_io[i]:
+                continue
+
             dur = e - s
             child_merged = _merge_intervals(direct_children[i])
             child_dur = sum(ce - cs for cs, ce in child_merged)
@@ -540,7 +592,11 @@ def _compute_batch_self_time_and_chain(
                 cur_p = parents[i]
                 while cur_p != -1:
                     p_name = evs[cur_p][2]
-                    if not _is_worker_boilerplate(p_name) and not _is_worker_fetch_name(p_name):
+                    if (
+                        not _is_worker_boilerplate(p_name)
+                        and not _is_worker_fetch_name(p_name)
+                        and not _is_non_data_io_frame(p_name)
+                    ):
                         if p_name != chain_rev[-1]:
                             chain_rev.append(p_name)
                     cur_p = parents[cur_p]
@@ -590,7 +646,7 @@ def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAd
     # 2. Collect worker-side events
     worker_fetches_by_batch: Dict[Tuple[str, int], Tuple[float, float, str]] = {}
     worker_fetches_unbatched: List[Tuple[str, str, float, float]] = []
-    worker_get_data_info: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    worker_get_data_info: Dict[str, List[Tuple[float, float, str]]] = defaultdict(list)
     worker_collate: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     worker_pids_set: Set[str] = set()
     # Keep per-pid (tid, ts, end, name) for self-time & call-chain attribution
@@ -643,7 +699,7 @@ def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAd
         if cat in (_DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_get_data_info_name(name):
             if main_pid is None or pid != main_pid:
                 worker_pids_set.add(pid)
-            worker_get_data_info[pid].append((ts, end))
+            worker_get_data_info[pid].append((ts, end, tid))
             per_pid_inner_events[pid].append((tid, ts, end, _normalize_frame_name(name)))
             continue
 
@@ -692,28 +748,29 @@ def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAd
     result.dataloader_call_count = profile.main_wait_count
 
     # Finalize worker-side batch breakdown
-    worker_batch_specs: List[Tuple[str, Optional[int], float, float]] = []
-    for (pid, bid), (s, e, _tid) in worker_fetches_by_batch.items():
-        worker_batch_specs.append((pid, bid, s, e))
+    worker_batch_specs: List[Tuple[str, Optional[str], Optional[int], float, float]] = []
+    for (pid, bid), (s, e, fetch_tid) in worker_fetches_by_batch.items():
+        worker_batch_specs.append((pid, fetch_tid, bid, s, e))
     if worker_fetches_unbatched:
-        by_pid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
-        for pid, _tid, s, e in worker_fetches_unbatched:
-            by_pid[pid].append((s, e))
-        for pid, spans in by_pid.items():
+        by_pid_tid: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
+        for pid, fetch_tid, s, e in worker_fetches_unbatched:
+            by_pid_tid[(pid, fetch_tid)].append((s, e))
+        for (pid, fetch_tid), spans in by_pid_tid.items():
             for s, e in _keep_outermost_intervals(spans):
-                worker_batch_specs.append((pid, None, s, e))
+                worker_batch_specs.append((pid, fetch_tid, None, s, e))
 
     global_self_totals: Dict[str, float] = defaultdict(float)
     global_incl_totals: Dict[str, float] = defaultdict(float)
     worker_records: List[WorkerBatchRecord] = []
 
-    for pid, bid, s, e in worker_batch_specs:
+    for pid, fetch_tid, bid, s, e in worker_batch_specs:
         fetch_us = e - s
-        gdi_spans = [
-            (max(s, gs), min(e, ge))
-            for gs, ge in worker_get_data_info.get(pid, [])
+        gdi_hits = [
+            (max(s, gs), min(e, ge), gtid)
+            for gs, ge, gtid in worker_get_data_info.get(pid, [])
             if gs < e and ge > s
         ]
+        gdi_spans = [(gs, ge) for gs, ge, _gtid in gdi_hits]
         col_spans = [
             (max(s, cs), min(e, ce))
             for cs, ce in worker_collate.get(pid, [])
@@ -722,8 +779,17 @@ def _extract_dataloader_events(events: List[Dict[str, Any]], result: TraceLensAd
         gdi_us = sum(x[1] - x[0] for x in _merge_intervals(gdi_spans))
         col_us = sum(x[1] - x[0] for x in _merge_intervals(col_spans))
 
+        # Scope hotspot attribution strictly to the fetch thread (plus any get_data_info thread)
+        # so unrelated background threads (e.g. logging QueueListener) on the same PID are excluded.
+        target_tids: Set[str] = set()
+        if fetch_tid:
+            target_tids.add(fetch_tid)
+        for _gs, _ge, gtid in gdi_hits:
+            if gtid:
+                target_tids.add(gtid)
+
         self_t, incl_t, io_read_us, top_op, top_self_us, chain_str = _compute_batch_self_time_and_chain(
-            per_pid_inner_events.get(pid, []), s, e
+            per_pid_inner_events.get(pid, []), s, e, target_tids=target_tids or None
         )
         for k, v in self_t.items():
             if not _is_get_data_info_name(k) and not _is_collate_name(k):

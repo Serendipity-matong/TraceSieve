@@ -257,8 +257,9 @@ def _infer_worker_root_cause(dl: DataLoaderProfile) -> str:
         )
     if dl.get_data_info_share_max_pct >= 50.0:
         return (
-            "DataLoader worker batch preparation is dominated by `dataset/get_data_info` "
-            "(metadata loading, deserialization, or per-sample I/O)."
+            "DataLoader worker batch preparation spends a large share of time in `dataset/get_data_info` "
+            "(no direct file-read leaf frames were verified inside `get_data_info`; inspect `get_data_info` "
+            "internals to separate storage I/O from deserialization/decoding/CPU preprocessing)."
         )
     return (
         "DataLoader workers take hundreds of milliseconds to seconds per batch; once prefetch "

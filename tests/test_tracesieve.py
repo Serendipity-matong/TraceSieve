@@ -556,6 +556,42 @@ def test_merged_main_and_worker_dataloader_trace(tmp_path: Path) -> None:
     ]
     for wpid, bid, fetch_us, gdi_us, col_us, read_us in worker_specs:
         ws = t0 - fetch_us
+        # Unrelated background logging thread on the SAME worker PID waiting on a queue `read`
+        # (must NOT be misattributed as a dataset file-read hotspot!)
+        log_tid = wpid + 9000
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": "logging/handlers.py(1530): QueueListener._monitor",
+                "pid": wpid,
+                "tid": log_tid,
+                "ts": ws,
+                "dur": fetch_us,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": "multiprocessing/connection.py(414): _recv_bytes",
+                "pid": wpid,
+                "tid": log_tid,
+                "ts": ws + 100.0,
+                "dur": fetch_us - 200.0,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": "<built-in method read of posix module>",
+                "pid": wpid,
+                "tid": log_tid,
+                "ts": ws + 200.0,
+                "dur": fetch_us - 400.0,
+            }
+        )
         # Thread entrypoint boilerplate wrapping the entire fetch
         events.append(
             {
@@ -667,6 +703,93 @@ def test_merged_main_and_worker_dataloader_trace(tmp_path: Path) -> None:
     assert "DataLoader Main vs. Worker Breakdown" in md
     assert "Batch 50" in md
     assert "read_json" in md
+    assert "QueueListener" not in md
+    assert "posix" not in md
+
+
+def test_worker_logging_thread_queue_read_not_misattributed(tmp_path: Path) -> None:
+    """Logging/IPC queue `read()` on a worker thread must NOT be ranked as dataset file I/O."""
+    t0 = 10_000_000.0
+    events = [
+        {
+            "ph": "X",
+            "cat": "dataloader_timing",
+            "name": "main dataloader wait/batch 1",
+            "pid": 1000,
+            "tid": 1000,
+            "ts": t0,
+            "dur": 2_000.0,
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "ampere_bf16_gemm_kernel",
+            "pid": 0,
+            "tid": 7,
+            "ts": t0 + 2_100.0,
+            "dur": 100_000.0,
+            "args": {"correlation": 1, "stream": 7},
+        },
+        # Worker fetch on tid=2001 (5.47s), with get_data_info taking 4.5s and no Python file-read leaf
+        {
+            "ph": "X",
+            "cat": "dataloader_timing",
+            "name": "worker fetch/batch 1",
+            "pid": 2001,
+            "tid": 2001,
+            "ts": t0 - 5_470_000.0,
+            "dur": 5_470_000.0,
+        },
+        {
+            "ph": "X",
+            "cat": "dataloader_timing",
+            "name": "dataset/get_data_info",
+            "pid": 2001,
+            "tid": 2001,
+            "ts": t0 - 5_460_000.0,
+            "dur": 4_500_000.0,
+        },
+        # Background logging thread on SAME worker PID (tid=2099) blocked on queue message read
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "logging/handlers.py(1530): QueueListener._monitor",
+            "pid": 2001,
+            "tid": 2099,
+            "ts": t0 - 5_470_000.0,
+            "dur": 5_470_000.0,
+        },
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "queue.py(171): get",
+            "pid": 2001,
+            "tid": 2099,
+            "ts": t0 - 5_469_000.0,
+            "dur": 5_468_000.0,
+        },
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "<built-in method read of _io.BufferedReader object at 0x7f0011223344>",
+            "pid": 2001,
+            "tid": 2099,
+            "ts": t0 - 5_468_000.0,
+            "dur": 5_466_000.0,
+        },
+    ]
+    trace_file = tmp_path / "worker_logging_read.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    dl = report.ir.dataloader_profile
+    assert dl.slowest_batch is not None
+    assert dl.slowest_batch.io_read_us == 0.0
+    assert dl.slowest_batch.top_inner_op is None
+    assert dl.top_worker_inner_ops == []
+    wb = next(f for f in report.findings if f.category == "DATALOADER_WORKER_BOTTLENECK")
+    assert "BufferedReader" not in wb.root_cause
+    assert "no direct file-read leaf frames were verified" in wb.root_cause
 
 
 def test_dataloader_partial_cp_window_guard() -> None:
