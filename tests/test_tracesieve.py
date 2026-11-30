@@ -365,6 +365,94 @@ def test_detects_cpu_launch_overhead_starvation(tmp_path: Path) -> None:
     assert any("CUDA Graph" in r or "reduce-overhead" in r for r in launch_finding.recommendations)
 
 
+def test_call_site_strips_addresses_and_skips_builtins(tmp_path: Path) -> None:
+    """Distinct `at 0x...` Tensor addresses on `<built-in method>` frames must collapse into one call site."""
+    events = []
+    t = 3_000_000.0
+    pid_cpu = 300
+    tid_main = 300
+    pid_gpu = 0
+    stream = 7
+    corr = 800
+    loop_start = t
+
+    for i in range(16):
+        n_pts = 32 + i * 11
+        # Simulate CPython built-in wrapper with unique Tensor memory address per iteration
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": f"<built-in method softmax of Tensor object at 0x7ce279d2{i:04x}>",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t - 2.0,
+                "dur": 58.0,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::_softmax",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t,
+                "dur": 50.0,
+                "args": {"External id": corr, "Input Dims": [[n_pts, 64]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t + 20.0,
+                "dur": 10.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "cunn_SoftMaxForward",
+                "pid": pid_gpu,
+                "tid": stream,
+                "ts": t + 35.0,
+                "dur": 14.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 80.0
+        corr += 1
+
+    events.append(
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "occ4d/refine.py(64): refine_patches",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": loop_start - 10.0,
+            "dur": (t - loop_start) + 20.0,
+        }
+    )
+
+    trace_file = tmp_path / "builtin_addr_loop.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    ragged = [f for f in report.findings if f.category == "RAGGED_LOOP"]
+    assert len(ragged) == 1
+    assert ragged[0].evidence["total_op_calls"] == 16
+    assert "0x" not in ragged[0].evidence["call_site"]
+    assert "<built-in" not in ragged[0].evidence["call_site"]
+    assert "occ4d/refine.py(64): refine_patches" in ragged[0].evidence["call_site"]
+
+
 def test_dataloader_partial_cp_window_guard() -> None:
     """Partial-window HTA CP must not drastically undercount full-window DataLoader starvation."""
     from tracesieve.detectors.dataloader import DataLoaderStarvationDetector

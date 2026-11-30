@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..loader import ensure_sibling_engines_on_path, load_raw_trace
@@ -266,12 +267,51 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
         result.op_gpu_events[key] = g["gpu_events"]
 
 
+_ADDRESS_RE = re.compile(r"\s+at\s+0x[0-9a-fA-F]+|0x[0-9a-fA-F]{6,}")
+_NN_MODULE_IDX_RE = re.compile(r"^(nn\.Module:\s*.+?)_\d+$")
+_SKIP_FRAME_PREFIXES = (
+    "<built-in ",
+    "<method ",
+    "torch/",
+    "typing.py",
+    "functools.py",
+    "contextlib.py",
+    "ProfilerStep",
+)
+
+
+def _normalize_frame_name(name: str) -> str:
+    """Strip object memory addresses (`at 0x...`) and per-instance `nn.Module` indices (`_0`, `_1`)."""
+    cleaned = _ADDRESS_RE.sub("", name).strip()
+    cleaned = re.sub(r"\s+>", ">", cleaned)
+    cleaned = _NN_MODULE_IDX_RE.sub(r"\1", cleaned)
+    return cleaned
+
+
+def _is_wrapper_frame(name: str) -> bool:
+    return any(name.startswith(prefix) for prefix in _SKIP_FRAME_PREFIXES)
+
+
+def _dedup_frames(frames: List[str]) -> List[str]:
+    out: List[str] = []
+    for f in frames:
+        if f and (not out or out[-1] != f):
+            out.append(f)
+    return out
+
+
 def _extract_call_site_from_tree(tree, evt: Dict[str, Any]) -> str:
-    """Walk parent pointers in Trace2Tree to find the nearest meaningful Python/nn.Module frame."""
-    frames: List[str] = []
+    """Walk parent pointers in Trace2Tree to find the innermost user `.py` frame (plus its `nn.Module`).
+
+    Skips `<built-in method ...>` and `torch/` wrappers, strips memory addresses (`at 0x...`),
+    and normalizes per-layer `nn.Module: Foo_0` suffixes so identical layers and loops aggregate.
+    """
+    innermost_py: Optional[str] = None
+    enclosing_module: Optional[str] = None
+    fallback_frame: Optional[str] = None
     cur = evt
     visited: Set[int] = set()
-    for _ in range(25):
+    for _ in range(40):
         parent_uid = cur.get("parent")
         if parent_uid is None or parent_uid in visited:
             break
@@ -280,15 +320,33 @@ def _extract_call_site_from_tree(tree, evt: Dict[str, Any]) -> str:
         if not parent:
             break
         cat = str(parent.get("cat", "")).lower()
-        name = str(parent.get("name", ""))
-        if cat == "python_function" or name.startswith("nn.Module:") or "loss" in name.lower():
-            if not name.startswith("torch/"):
-                frames.append(name)
-                if len(frames) >= 2:
-                    break
+        raw_name = str(parent.get("name", ""))
+        if cat == "python_function" or raw_name.startswith("nn.Module:") or "loss" in raw_name.lower():
+            clean_name = _normalize_frame_name(raw_name)
+            if not clean_name:
+                cur = parent
+                continue
+            if _is_wrapper_frame(clean_name):
+                if fallback_frame is None and not clean_name.startswith("ProfilerStep"):
+                    fallback_frame = clean_name
+            elif clean_name.startswith("nn.Module:"):
+                if enclosing_module is None:
+                    enclosing_module = clean_name
+                    if innermost_py is not None:
+                        break
+            else:
+                if innermost_py is None:
+                    innermost_py = clean_name
         cur = parent
-    if frames:
-        return " -> ".join(reversed(frames))
+
+    if enclosing_module and innermost_py:
+        return f"{enclosing_module} -> {innermost_py}"
+    if innermost_py:
+        return innermost_py
+    if enclosing_module:
+        return enclosing_module
+    if fallback_frame:
+        return fallback_frame
     return "<top-level>"
 
 
@@ -538,6 +596,7 @@ def _find_enclosing_py_frame(
     py_funcs: List[Dict[str, Any]], tid: Any, start: float, end: float
 ) -> str:
     matches: List[Tuple[float, str]] = []
+    fallback: Optional[Tuple[float, str]] = None
     for pf in py_funcs:
         if tid is not None and pf.get("tid") != tid:
             continue
@@ -545,14 +604,18 @@ def _find_enclosing_py_frame(
         pdur = float(pf.get("dur", 0.0))
         pend = pts + pdur
         if pts <= start + 1.0 and pend >= end - 1.0:
-            name = str(pf.get("name", ""))
-            if not name.startswith("ProfilerStep"):
-                matches.append((pdur, name))
+            clean_name = _normalize_frame_name(str(pf.get("name", "")))
+            if not clean_name or clean_name.startswith("ProfilerStep"):
+                continue
+            if _is_wrapper_frame(clean_name):
+                if fallback is None or pdur < fallback[0]:
+                    fallback = (pdur, clean_name)
+            else:
+                matches.append((pdur, clean_name))
     if not matches:
-        return "<top-level>"
+        return fallback[1] if fallback else "<top-level>"
     matches.sort(key=lambda x: x[0])
-    # Innermost + parent frame
-    picked = [m[1] for m in matches[:2]]
+    picked = _dedup_frames([m[1] for m in matches])[:2]
     return " -> ".join(reversed(picked))
 
 
@@ -618,9 +681,10 @@ def _shorten_call_stack(stack: Any) -> str:
         except (ValueError, SyntaxError):
             pass
     if isinstance(stack, (list, tuple)):
-        parts = [str(p).strip() for p in stack if str(p).strip()]
+        parts = [_normalize_frame_name(str(p)) for p in stack if str(p).strip()]
     else:
-        parts = [p.strip() for p in str(stack).replace("\n", " -> ").split("->") if p.strip()]
+        parts = [_normalize_frame_name(p) for p in str(stack).replace("\n", " -> ").split("->") if p.strip()]
+    parts = _dedup_frames(parts)
     if len(parts) <= 4:
         return " -> ".join(parts)
     return " -> ".join(parts[-4:])
