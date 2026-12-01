@@ -136,6 +136,8 @@ class StragglerInfo(BaseModel):
     max_comm_skew_us: float = 0.0
     worst_collective_name: Optional[str] = None
     per_rank_step_us: Dict[int, float] = Field(default_factory=dict)
+    total_comm_kernel_count: int = 0
+    top_comm_kernels: List[KernelMatchStat] = Field(default_factory=list)
 
 
 class WorkerBatchRecord(BaseModel):

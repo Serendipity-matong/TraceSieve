@@ -1254,6 +1254,59 @@ def test_roofline_op_skips_cuda_graph_launch_wrappers() -> None:
     assert findings[0].evidence["op_name"] == "aten::_softmax"
 
 
+def test_single_rank_exposed_comm_reports_collective_kernel_breakdown(tmp_path: Path) -> None:
+    """Single-rank traces with high exposed NCCL must report top collective kernel count/total/avg latency."""
+    events = []
+    t = 1_000_000.0
+    corr = 1
+    # 150 small 45us Ring AllReduce calls (6.75ms) interleaved with 100us compute kernels (15ms) => ~30% exposed comm
+    for _ in range(150):
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "ampere_bf16_gemm_kernel",
+                "pid": 0,
+                "tid": 7,
+                "ts": t,
+                "dur": 100.0,
+                "args": {"correlation": corr, "stream": 7},
+            }
+        )
+        corr += 1
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL(ncclDevKernelArgsStorage<4096ul>)",
+                "pid": 0,
+                "tid": 7,
+                "ts": t + 102.0,
+                "dur": 45.0,
+                "args": {"correlation": corr, "stream": 7},
+            }
+        )
+        corr += 1
+        t += 150.0
+
+    trace_file = tmp_path / "single_rank_nccl_latency.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    si = report.ir.straggler_info
+    assert si.total_comm_kernel_count == 150
+    assert len(si.top_comm_kernels) == 1
+    assert "AllReduce_Sum_bf16_RING_LL" in si.top_comm_kernels[0].kernel_name
+    assert abs(si.top_comm_kernels[0].avg_us - 45.0) < 1e-3
+
+    cf = next(f for f in report.findings if f.category == "STRAGGLER_COMM")
+    assert cf.evidence["total_comm_kernel_count"] == 150
+    assert cf.evidence["top_comm_kernels"][0]["count"] == 150
+    assert abs(cf.evidence["top_comm_kernels"][0]["avg_us"] - 45.0) < 0.2
+    assert "AllReduce_Sum_bf16_RING_LL" in cf.summary
+    assert "latency-bound" in cf.root_cause.lower()
+
+
 def test_real_bundled_tracelens_and_hta_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (

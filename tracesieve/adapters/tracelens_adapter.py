@@ -43,6 +43,8 @@ class TraceLensAdapterResult:
     gpu_busy_intervals: List[Tuple[float, float]] = field(default_factory=list)
     max_comm_skew_us: float = 0.0
     worst_collective_name: Optional[str] = None
+    total_comm_kernel_count: int = 0
+    top_comm_kernels: List[KernelMatchStat] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -128,10 +130,11 @@ def run_tracelens_analysis(
     data = raw_trace if raw_trace is not None else load_raw_trace(trace_path)
     events = data.get("traceEvents", [])
 
-    # Always scan raw events for DataLoader wait intervals, checkpoint saves, and compute execution paths
+    # Always scan raw events for DataLoader wait intervals, checkpoint saves, compute paths, and comm kernels
     _extract_dataloader_events(events, result)
     _extract_checkpoint_events(events, result)
     _extract_compute_path_profile(events, result)
+    _extract_comm_kernels(events, result)
 
     if tl_ok:
         try:
@@ -1371,6 +1374,65 @@ def _extract_compute_path_profile(events: List[Dict[str, Any]], result: TraceLen
         total_scalar_simt_us=sum(f.total_scalar_simt_us for f in families),
         total_tensor_core_us=sum(f.total_tensor_core_us for f in families),
     )
+
+
+_COMM_KERNEL_MARKERS = (
+    "nccl",
+    "rccl",
+    "cross_device_reduce",
+    "custom_all_reduce",
+    "allreduce",
+    "all_reduce",
+    "allgather",
+    "all_gather",
+    "reducescatter",
+    "reduce_scatter",
+    "alltoall",
+    "all_to_all",
+)
+
+
+def _is_comm_kernel_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _COMM_KERNEL_MARKERS)
+
+
+def _extract_comm_kernels(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:
+    """Aggregate GPU collective communication kernels (NCCL/RCCL/custom all-reduce) on the primary rank."""
+    by_name: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0.0])  # [count, total_us]
+    total_count = 0
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        if str(ev.get("cat", "")).lower() != "kernel":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        name = str(ev.get("name", ""))
+        if not name or not _is_comm_kernel_name(name):
+            continue
+        clean = _normalize_frame_name(name)
+        entry = by_name[clean]
+        entry[0] += 1.0
+        entry[1] += dur
+        total_count += 1
+
+    if not by_name:
+        return
+
+    ranked = sorted(by_name.items(), key=lambda x: -x[1][1])[:10]
+    result.total_comm_kernel_count = total_count
+    result.top_comm_kernels = [
+        KernelMatchStat(
+            kernel_name=kname,
+            count=int(cnt),
+            total_us=tot,
+            avg_us=(tot / cnt) if cnt > 0 else 0.0,
+            exec_path="comm",
+        )
+        for kname, (cnt, tot) in ranked
+    ]
 
 
 def _run_pure_json_fallback(events: List[Dict[str, Any]], result: TraceLensAdapterResult) -> None:

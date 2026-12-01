@@ -137,6 +137,9 @@ def analyze_trace(
     if tl_res.max_comm_skew_us > 0:
         ir.straggler_info.max_comm_skew_us = tl_res.max_comm_skew_us
         ir.straggler_info.worst_collective_name = tl_res.worst_collective_name
+    if tl_res.top_comm_kernels:
+        ir.straggler_info.total_comm_kernel_count = tl_res.total_comm_kernel_count
+        ir.straggler_info.top_comm_kernels = tl_res.top_comm_kernels
 
     # 4. Run pluggable bottleneck detectors on UnifiedTraceIR
     active_detectors = detectors if detectors is not None else DEFAULT_DETECTORS
