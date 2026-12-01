@@ -1211,6 +1211,49 @@ def test_dataloader_partial_cp_window_guard() -> None:
     assert findings[0].estimated_step_gain_ms >= 400.0
 
 
+def test_roofline_op_skips_cuda_graph_launch_wrappers() -> None:
+    """CUDA/HIP graph replay wrappers (cudaGraphLaunch) wrap whole graphs and must not emit ROOFLINE_OP."""
+    from tracesieve.detectors.roofline_op import RooflineOpDetector
+    from tracesieve.schema import OpAggregateRecord, StepSummary, UnifiedTraceIR
+
+    ir = UnifiedTraceIR(
+        source_paths=["dummy.json"],
+        step_summary=StepSummary(total_time_us=500_000.0, compute_us=300_000.0),
+        op_aggregates=[
+            OpAggregateRecord(
+                op_name="cudaGraphLaunch",
+                call_site="<top-level>",
+                call_count=82,
+                total_gpu_us=284_370.0,
+                mean_gpu_us=3467.9,
+                total_kernel_launches=15000,
+                bound_type="unknown",
+            ),
+            OpAggregateRecord(
+                op_name="hipGraphLaunch",
+                call_site="<top-level>",
+                call_count=10,
+                total_gpu_us=80_000.0,
+                mean_gpu_us=8000.0,
+                total_kernel_launches=200,
+                bound_type="unknown",
+            ),
+            OpAggregateRecord(
+                op_name="aten::_softmax",
+                call_site="model.py(42): forward",
+                call_count=20,
+                total_gpu_us=60_000.0,
+                mean_gpu_us=3000.0,
+                total_kernel_launches=20,
+                bound_type="memory",
+            ),
+        ],
+    )
+    findings = RooflineOpDetector().detect(ir)
+    assert len(findings) == 1
+    assert findings[0].evidence["op_name"] == "aten::_softmax"
+
+
 def test_real_bundled_tracelens_and_hta_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (
