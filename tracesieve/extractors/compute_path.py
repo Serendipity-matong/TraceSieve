@@ -1,0 +1,320 @@
+"""Generic GPU compute execution-path extractor (scalar/SIMT vs. Tensor Core across all backends)."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..core.intervals import keep_outermost_intervals
+from ..schema import (
+    ComputeDirectionProfile,
+    ComputeFamilyProfile,
+    ComputePathProfile,
+    KernelMatchStat,
+)
+from .common import classify_compute_kernel_path, infer_main_pid
+
+_BWD_MARKERS = (
+    "backward",
+    "bwd",
+    "dgrad",
+    "wgrad",
+    "kbackward",
+    "kbwd",
+    "autograd::engine::evaluate_function",
+)
+_BWD_SUFFIX_RE = re.compile(r"(?:_?backward\d*|functionbackward\d*|bwd\d*)$", re.IGNORECASE)
+_EVAL_FN_PREFIX_RE = re.compile(r"^autograd::engine::evaluate_function:\s*", re.IGNORECASE)
+
+
+def _is_backward_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _BWD_MARKERS)
+
+
+def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, str]]:
+    """Map any compute CPU op / GPU kernel to a canonical (family, backend) pair shared by forward & backward."""
+    olow = op_name.lower()
+    klow = kname.lower()
+
+    if any(
+        t in olow or t in klow
+        for t in (
+            "spconv",
+            "sparseconv",
+            "submconv",
+            "indiceconv",
+            "indice_conv",
+            "implicit_gemm",
+            "cumm::conv",
+            "cumm::gemm",
+        )
+    ):
+        return ("spconv", "spconv")
+    if any(
+        t in olow for t in ("scaled_dot_product_attention", "flash_attention", "efficient_attention", "sdpa")
+    ) or any(t in klow for t in ("flash_fwd", "flash_bwd", "fmha")):
+        return ("attention", "sdpa")
+    if any(t in olow for t in ("convolution", "conv1d", "conv2d", "conv3d", "cudnn_conv", "miopen_conv")) or any(
+        t in klow for t in ("cudnn", "convolve_", "winograd", "dgrad", "wgrad", "fprop")
+    ):
+        return ("conv", "cudnn")
+    if any(
+        t in olow
+        for t in (
+            "aten::mm",
+            "aten::addmm",
+            "aten::bmm",
+            "aten::matmul",
+            "aten::linear",
+            "mmbackward",
+            "addmmbackward",
+            "bmmbackward",
+        )
+    ) or any(t in klow for t in ("sgemm", "hgemm", "gemm", "cublas")):
+        backend = "cutlass" if "cutlass" in klow else "cublas"
+        return ("gemm", backend)
+
+    kpath = classify_compute_kernel_path(kname)
+    if kpath in ("scalar_simt", "tensor_core"):
+        base = _EVAL_FN_PREFIX_RE.sub("", op_name).strip()
+        base = _BWD_SUFFIX_RE.sub("", base).strip(" :._")
+        fam = base if base else "custom_compute"
+        backend = "cutlass" if "cutlass" in klow else "generic"
+        return (fam, backend)
+    return None
+
+
+def _infer_kernel_direction(kname: str) -> str:
+    low = kname.lower()
+    if any(t in low for t in ("dgrad", "wgrad", "kbackward", "kbwd", "backward", "bwd")):
+        return "backward"
+    if any(t in low for t in ("fprop", "kforward", "kfwd", "forward", "fwd")):
+        return "forward"
+    return "unknown"
+
+
+def extract_compute_path_profile(
+    events: List[Dict[str, Any]],
+    main_pid: Optional[str] = None,
+) -> ComputePathProfile:
+    """Scan all GPU kernels linked to compute ops and break down scalar/SIMT vs. Tensor Core vs. total GPU time."""
+    resolved_main = main_pid or infer_main_pid(events)
+
+    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool]]] = defaultdict(list)
+    launches_by_tid: Dict[Tuple[str, str], List[Tuple[float, int]]] = defaultdict(list)
+    ext_id_context: Dict[int, Tuple[str, str]] = {}
+    gpu_kernels: List[Tuple[str, float, int, int]] = []
+    compute_cpu_ops: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
+
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        ts = float(ev.get("ts", 0.0) or 0.0)
+        end = ts + dur
+        cat = str(ev.get("cat", "")).lower()
+        name = str(ev.get("name", ""))
+        pid = str(ev.get("pid", ""))
+        tid = str(ev.get("tid", ""))
+        args = ev.get("args") or {}
+
+        if cat == "kernel":
+            corr = int(args.get("correlation", -1) or -1)
+            ext_id = int(args.get("External id", -1) or -1)
+            gpu_kernels.append((name, dur, corr, ext_id))
+            continue
+
+        if resolved_main is not None and pid and pid != resolved_main:
+            continue
+
+        if cat in ("cuda_runtime", "cuda_driver"):
+            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
+            if corr > 0:
+                launches_by_tid[(pid, tid)].append((ts, corr))
+            continue
+
+        if cat in ("cpu_op", "user_annotation", "python_function"):
+            is_bwd = _is_backward_name(name)
+            is_cpu_op = cat == "cpu_op"
+            scopes_by_tid[(pid, tid)].append((ts, end, name, is_bwd, is_cpu_op))
+            ext_id = int(args.get("External id", -1) or -1)
+            if ext_id > 0 and is_cpu_op:
+                ext_id_context[ext_id] = (name, "backward" if is_bwd else "forward")
+
+    if not gpu_kernels:
+        return ComputePathProfile()
+
+    corr_context: Dict[int, Tuple[str, str]] = {}
+    for key, launches in launches_by_tid.items():
+        scopes = scopes_by_tid.get(key, [])
+        if not scopes:
+            continue
+        scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        launches.sort(key=lambda x: x[0])
+
+        active: List[Tuple[float, float, str, bool, bool]] = []
+        si = 0
+        ns = len(scopes)
+        for rts, corr in launches:
+            while si < ns and scopes[si][0] <= rts + 0.5:
+                sc = scopes[si]
+                if sc[1] >= rts - 0.5:
+                    active.append(sc)
+                si += 1
+            if active:
+                active = [sc for sc in active if sc[1] >= rts - 0.5]
+            if not active:
+                continue
+
+            has_bwd = any(sc[3] for sc in active)
+            cpu_ops_active = [sc[2] for sc in active if sc[4]]
+            chosen_op = ""
+            for cand in reversed(cpu_ops_active):
+                if _classify_compute_family(cand, "") is not None:
+                    chosen_op = cand
+                    break
+            if not chosen_op:
+                chosen_op = cpu_ops_active[-1] if cpu_ops_active else active[-1][2]
+            direction = "backward" if has_bwd else "forward"
+            corr_context[corr] = (chosen_op, direction)
+
+    for key, scopes in scopes_by_tid.items():
+        scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        active_bwd_end = -1.0
+        for s, e, name, is_bwd, is_cpu_op in scopes:
+            if is_bwd and e > active_bwd_end:
+                active_bwd_end = e
+            if is_cpu_op:
+                fam_info = _classify_compute_family(name, "")
+                if fam_info is not None:
+                    d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
+                    compute_cpu_ops[(fam_info[0], d)].append((s, e))
+
+    fam_buckets: Dict[str, Dict[str, Any]] = {}
+    for kname, kdur, corr, ext_id in gpu_kernels:
+        ctx = corr_context.get(corr) if corr > 0 else None
+        if ctx is None and ext_id > 0:
+            ctx = ext_id_context.get(ext_id)
+
+        op_name = ctx[0] if ctx else ""
+        fam_info = _classify_compute_family(op_name, kname)
+        if fam_info is None:
+            continue
+        family, backend = fam_info
+
+        kdir = _infer_kernel_direction(kname)
+        if ctx and ctx[1] in ("forward", "backward"):
+            direction = ctx[1]
+            if direction == "forward" and kdir == "backward":
+                direction = "backward"
+        else:
+            direction = kdir
+
+        fb = fam_buckets.get(family)
+        if fb is None:
+            fb = {"backend": backend, "dirs": {}, "op_names": set()}
+            fam_buckets[family] = fb
+        elif fb["backend"] == "generic" and backend != "generic":
+            fb["backend"] = backend
+
+        db = fb["dirs"].get(direction)
+        if db is None:
+            db = {
+                "op_names": set(),
+                "op_total_gpu_us": 0.0,
+                "all_linked_kernel_count": 0,
+                "scalar_kernel_count": 0,
+                "scalar_total_us": 0.0,
+                "scalar_by_name": defaultdict(lambda: [0, 0.0]),
+                "tc_kernel_count": 0,
+                "tc_total_us": 0.0,
+                "other_kernel_count": 0,
+                "other_total_us": 0.0,
+            }
+            fb["dirs"][direction] = db
+
+        if op_name:
+            db["op_names"].add(op_name)
+            fb["op_names"].add(op_name)
+        db["op_total_gpu_us"] += kdur
+        db["all_linked_kernel_count"] += 1
+
+        kpath = classify_compute_kernel_path(kname)
+        if kpath == "scalar_simt":
+            db["scalar_kernel_count"] += 1
+            db["scalar_total_us"] += kdur
+            entry = db["scalar_by_name"][kname]
+            entry[0] += 1
+            entry[1] += kdur
+        elif kpath == "tensor_core":
+            db["tc_kernel_count"] += 1
+            db["tc_total_us"] += kdur
+        else:
+            db["other_kernel_count"] += 1
+            db["other_total_us"] += kdur
+
+    if not fam_buckets:
+        return ComputePathProfile()
+
+    families: List[ComputeFamilyProfile] = []
+    for family, fb in fam_buckets.items():
+        dir_profiles: Dict[str, Optional[ComputeDirectionProfile]] = {}
+        for d in ("forward", "backward", "unknown"):
+            db = fb["dirs"].get(d)
+            if db is None:
+                dir_profiles[d] = None
+                continue
+            scalar_list = [
+                KernelMatchStat(
+                    kernel_name=kn,
+                    count=cnt,
+                    total_us=tot,
+                    avg_us=(tot / cnt) if cnt > 0 else 0.0,
+                    exec_path="scalar_simt",
+                )
+                for kn, (cnt, tot) in sorted(db["scalar_by_name"].items(), key=lambda x: -x[1][1])
+            ]
+            raw_ops = compute_cpu_ops.get((family, d), [])
+            op_call_count = len(keep_outermost_intervals(raw_ops))
+            dir_profiles[d] = ComputeDirectionProfile(
+                direction=d,
+                op_names=sorted(db["op_names"]),
+                op_call_count=op_call_count,
+                op_total_gpu_us=db["op_total_gpu_us"],
+                all_linked_kernel_count=db["all_linked_kernel_count"],
+                scalar_simt_kernel_count=db["scalar_kernel_count"],
+                scalar_simt_total_us=db["scalar_total_us"],
+                scalar_simt_kernels=scalar_list,
+                tensor_core_kernel_count=db["tc_kernel_count"],
+                tensor_core_total_us=db["tc_total_us"],
+                other_kernel_count=db["other_kernel_count"],
+                other_kernel_total_us=db["other_total_us"],
+            )
+
+        parts = [p for p in dir_profiles.values() if p is not None]
+        families.append(
+            ComputeFamilyProfile(
+                family=family,
+                backend=fb["backend"],
+                forward=dir_profiles["forward"],
+                backward=dir_profiles["backward"],
+                unknown=dir_profiles["unknown"],
+                total_scalar_simt_kernel_count=sum(p.scalar_simt_kernel_count for p in parts),
+                total_scalar_simt_us=sum(p.scalar_simt_total_us for p in parts),
+                total_tensor_core_us=sum(p.tensor_core_total_us for p in parts),
+                total_family_gpu_us=sum(p.op_total_gpu_us for p in parts),
+                op_names=sorted(fb["op_names"]),
+            )
+        )
+
+    families.sort(key=lambda f: (f.total_scalar_simt_us, f.total_family_gpu_us), reverse=True)
+    return ComputePathProfile(
+        families=families,
+        total_scalar_simt_kernel_count=sum(f.total_scalar_simt_kernel_count for f in families),
+        total_scalar_simt_us=sum(f.total_scalar_simt_us for f in families),
+        total_tensor_core_us=sum(f.total_tensor_core_us for f in families),
+    )
