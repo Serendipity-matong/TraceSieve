@@ -1307,6 +1307,74 @@ def test_single_rank_exposed_comm_reports_collective_kernel_breakdown(tmp_path: 
     assert "latency-bound" in cf.root_cause.lower()
 
 
+def test_scalar_compute_path_title_includes_unattributed_total() -> None:
+    """When unattributed-direction scalar kernels coexist with forward/backward, title must show total duration."""
+    from tracesieve.detectors.compute_path import ScalarComputePathDetector
+    from tracesieve.schema import (
+        ComputeDirectionProfile,
+        ComputeFamilyProfile,
+        ComputePathProfile,
+        KernelMatchStat,
+        StepSummary,
+        UnifiedTraceIR,
+    )
+
+    ir = UnifiedTraceIR(
+        source_paths=["dummy.json"],
+        step_summary=StepSummary(total_time_us=22_000.0, compute_us=21_000.0),
+        compute_path_profile=ComputePathProfile(
+            families=[
+                ComputeFamilyProfile(
+                    family="gemm",
+                    backend="cublas",
+                    forward=ComputeDirectionProfile(
+                        direction="forward",
+                        op_total_gpu_us=11_080.0,
+                        all_linked_kernel_count=6,
+                        scalar_simt_kernel_count=6,
+                        scalar_simt_total_us=11_080.0,
+                        scalar_simt_kernels=[
+                            KernelMatchStat(
+                                kernel_name="ampere_sgemm_128x128_nn",
+                                count=6,
+                                total_us=11_080.0,
+                                avg_us=1846.7,
+                                exec_path="scalar_simt",
+                            )
+                        ],
+                    ),
+                    unknown=ComputeDirectionProfile(
+                        direction="unknown",
+                        op_total_gpu_us=2_380.0,
+                        all_linked_kernel_count=2,
+                        scalar_simt_kernel_count=2,
+                        scalar_simt_total_us=2_380.0,
+                        scalar_simt_kernels=[
+                            KernelMatchStat(
+                                kernel_name="ampere_sgemm_128x128_tn",
+                                count=2,
+                                total_us=2_380.0,
+                                avg_us=1190.0,
+                                exec_path="scalar_simt",
+                            )
+                        ],
+                    ),
+                    total_scalar_simt_kernel_count=8,
+                    total_scalar_simt_us=13_460.0,
+                    total_family_gpu_us=13_460.0,
+                )
+            ],
+            total_scalar_simt_kernel_count=8,
+            total_scalar_simt_us=13_460.0,
+        ),
+    )
+    findings = ScalarComputePathDetector().detect(ir)
+    assert len(findings) == 1
+    assert "13.46ms total" in findings[0].title
+    assert "11.08ms fwd" in findings[0].title
+    assert "2.38ms unattributed" in findings[0].title
+
+
 def test_real_bundled_tracelens_and_hta_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (
