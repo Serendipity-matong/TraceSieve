@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import gzip
 import json
-import os
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .schema import TraceCapabilities
+from ..schema import TraceCapabilities
 
 _STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
 _RANK_RE = re.compile(r"rank[_-]?(\d+)", re.IGNORECASE)
@@ -18,7 +17,7 @@ _RANK_RE = re.compile(r"rank[_-]?(\d+)", re.IGNORECASE)
 
 def ensure_sibling_engines_on_path() -> Tuple[bool, bool]:
     """Allow local development with sibling HolisticTraceAnalysis / TraceLens checkouts."""
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parent.parent.parent
     parent_dir = repo_root.parent
     for sibling in ("HolisticTraceAnalysis", "TraceLens"):
         candidate = parent_dir / sibling
@@ -176,6 +175,5 @@ def pick_steady_state_step(steps: List[int], requested_step: Optional[int] = Non
         return requested_step, steps.index(requested_step)
     if len(steps) == 1:
         return steps[0], 0
-    # Prefer the second step (index 1) or middle steady-state step
     idx = 1 if len(steps) <= 3 else len(steps) // 2
     return steps[idx], idx

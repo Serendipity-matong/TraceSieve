@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
+from ..core.intervals import overlaps_any_span
 from ..schema import Finding, IdleGapRecord, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
@@ -18,7 +19,7 @@ class SyncDrainDetector(BaseDetector):
             g
             for g in ir.idle_gaps
             if (g.drain_type == "sync_drain" or g.sync_call_name is not None)
-            and not _is_inside_spans(g.start_us, g.end_us, ckpt_spans)
+            and not overlaps_any_span(g.start_us, g.end_us, ckpt_spans)
         ]
         if not sync_gaps:
             return []
@@ -87,15 +88,3 @@ class SyncDrainDetector(BaseDetector):
             )
 
         return findings
-
-
-def _is_inside_spans(start_us: float, end_us: float, spans: List[tuple[float, float]]) -> bool:
-    dur = end_us - start_us
-    if dur <= 0 or not spans:
-        return False
-    ov = 0.0
-    for s, e in spans:
-        if e <= start_us or s >= end_us:
-            continue
-        ov += min(end_us, e) - max(start_us, s)
-    return ov >= 0.5 * dur

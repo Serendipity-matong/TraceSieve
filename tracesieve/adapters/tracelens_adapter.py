@@ -8,7 +8,17 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ..loader import ensure_sibling_engines_on_path, load_raw_trace
+from ..core.frames import (
+    dedup_frames as _dedup_frames,
+    is_wrapper_frame as _is_wrapper_frame,
+    normalize_frame_name as _normalize_frame_name,
+    shorten_call_stack as _shorten_call_stack,
+)
+from ..core.intervals import (
+    keep_outermost_intervals as _keep_outermost_intervals,
+    merge_intervals as _merge_intervals,
+)
+from ..core.loader import ensure_sibling_engines_on_path, load_raw_trace
 from ..schema import (
     CheckpointProfile,
     CheckpointSaveRecord,
@@ -351,39 +361,6 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
         result.op_gpu_events[key] = g["gpu_events"]
 
 
-_ADDRESS_RE = re.compile(r"\s+at\s+0x[0-9a-fA-F]+|0x[0-9a-fA-F]{6,}")
-_NN_MODULE_IDX_RE = re.compile(r"^(nn\.Module:\s*.+?)_\d+$")
-_SKIP_FRAME_PREFIXES = (
-    "<built-in ",
-    "<method ",
-    "torch/",
-    "typing.py",
-    "functools.py",
-    "contextlib.py",
-    "ProfilerStep",
-)
-
-
-def _normalize_frame_name(name: str) -> str:
-    """Strip object memory addresses (`at 0x...`) and per-instance `nn.Module` indices (`_0`, `_1`)."""
-    cleaned = _ADDRESS_RE.sub("", name).strip()
-    cleaned = re.sub(r"\s+>", ">", cleaned)
-    cleaned = _NN_MODULE_IDX_RE.sub(r"\1", cleaned)
-    return cleaned
-
-
-def _is_wrapper_frame(name: str) -> bool:
-    return any(name.startswith(prefix) for prefix in _SKIP_FRAME_PREFIXES)
-
-
-def _dedup_frames(frames: List[str]) -> List[str]:
-    out: List[str] = []
-    for f in frames:
-        if f and (not out or out[-1] != f):
-            out.append(f)
-    return out
-
-
 def _extract_call_site_from_tree(tree, evt: Dict[str, Any]) -> str:
     """Walk parent pointers in Trace2Tree to find the innermost user `.py` frame (plus its `nn.Module`).
 
@@ -499,20 +476,6 @@ def _infer_main_pid(events: List[Dict[str, Any]]) -> Optional[str]:
     if runtime_votes:
         return max(runtime_votes.items(), key=lambda x: x[1])[0]
     return None
-
-
-def _keep_outermost_intervals(spans: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
-    """Drop intervals strictly nested inside another interval on the same timeline."""
-    if not spans:
-        return []
-    # Sort by start ascending, longest duration first
-    ordered = sorted(spans, key=lambda x: (x[0], -(x[1] - x[0])))
-    kept: List[Tuple[float, float]] = []
-    for s, e in ordered:
-        if kept and s >= kept[-1][0] and e <= kept[-1][1]:
-            continue
-        kept.append((s, e))
-    return kept
 
 
 def _is_worker_boilerplate(name: str) -> bool:
@@ -1714,20 +1677,6 @@ def _find_enclosing_op(
     return best[1] if best else None
 
 
-def _merge_intervals(intervals: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
-    if not intervals:
-        return []
-    ordered = sorted(intervals, key=lambda x: x[0])
-    merged = [ordered[0]]
-    for s, e in ordered[1:]:
-        ls, le = merged[-1]
-        if s <= le:
-            merged[-1] = (ls, max(le, e))
-        else:
-            merged.append((s, e))
-    return merged
-
-
 def _format_shape(dims: Any) -> str:
     if dims is None:
         return ""
@@ -1748,23 +1697,3 @@ def _infer_bound_type(op_name: str, op_cat: str) -> str:
     if any(k in low_name or k in low_cat for k in ("norm", "softmax", "elementwise", "add", "mul", "copy", "index", "cat", "slice", "loss", "cross_entropy")):
         return "memory"
     return "unknown"
-
-
-def _shorten_call_stack(stack: Any) -> str:
-    if isinstance(stack, str) and stack.strip().startswith("["):
-        import ast
-
-        try:
-            parsed = ast.literal_eval(stack)
-            if isinstance(parsed, (list, tuple)):
-                stack = parsed
-        except (ValueError, SyntaxError):
-            pass
-    if isinstance(stack, (list, tuple)):
-        parts = [_normalize_frame_name(str(p)) for p in stack if str(p).strip()]
-    else:
-        parts = [_normalize_frame_name(p) for p in str(stack).replace("\n", " -> ").split("->") if p.strip()]
-    parts = _dedup_frames(parts)
-    if len(parts) <= 4:
-        return " -> ".join(parts)
-    return " -> ".join(parts[-4:])

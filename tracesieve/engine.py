@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .adapters import run_hta_analysis, run_tracelens_analysis
+from .core.intervals import interval_overlap_us
+from .core.loader import discover_trace_files, pick_steady_state_step, probe_capabilities
 from .detectors import DEFAULT_DETECTORS, BaseDetector
-from .loader import discover_trace_files, pick_steady_state_step, probe_capabilities
 from .schema import (
     ComparisonMetricDiff,
     ComparisonReport,
@@ -88,13 +89,13 @@ def analyze_trace(
     if tl_res.dataloader_intervals:
         if tl_res.gpu_busy_intervals:
             ir.dataloader_profile.main_gpu_idle_us = sum(
-                max(0.0, (e - s) - _interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
+                max(0.0, (e - s) - interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
                 for s, e in tl_res.dataloader_intervals
             )
         elif ir.idle_gaps:
             sorted_gaps = sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
             ir.dataloader_profile.main_gpu_idle_us = sum(
-                _interval_overlap_us(s, e, sorted_gaps) for s, e in tl_res.dataloader_intervals
+                interval_overlap_us(s, e, sorted_gaps) for s, e in tl_res.dataloader_intervals
             )
 
     # Compute exact GPU-idle time during each model checkpoint save
@@ -109,10 +110,10 @@ def analyze_trace(
             if tl_res.gpu_busy_intervals:
                 save.gpu_idle_us = max(
                     0.0,
-                    save.dur_us - _interval_overlap_us(save.start_us, save.end_us, tl_res.gpu_busy_intervals),
+                    save.dur_us - interval_overlap_us(save.start_us, save.end_us, tl_res.gpu_busy_intervals),
                 )
             elif sorted_gaps:
-                save.gpu_idle_us = _interval_overlap_us(save.start_us, save.end_us, sorted_gaps)
+                save.gpu_idle_us = interval_overlap_us(save.start_us, save.end_us, sorted_gaps)
             total_ckpt_idle += save.gpu_idle_us
         ir.checkpoint_profile.total_gpu_idle_us = total_ckpt_idle
 
@@ -220,7 +221,7 @@ def _align_critical_path(ir: UnifiedTraceIR, cp_corrs, cp_intervals: List[Tuple[
         for gts, gdur, corr in gpu_events:
             if corr > 0 and corr in cp_corrs:
                 cp_us += gdur
-            elif cp_intervals and _interval_overlap_us(gts, gts + gdur, cp_intervals) > 0.5 * gdur:
+            elif cp_intervals and interval_overlap_us(gts, gts + gdur, cp_intervals) > 0.5 * gdur:
                 cp_us += gdur
         op.cp_gpu_us = cp_us
         op.cp_ratio = (cp_us / op.total_gpu_us) if op.total_gpu_us > 0 else 0.0
@@ -228,26 +229,11 @@ def _align_critical_path(ir: UnifiedTraceIR, cp_corrs, cp_intervals: List[Tuple[
     # 2. Align idle gaps via interval overlap with HTA critical path
     if cp_intervals:
         for gap in ir.idle_gaps:
-            ov = _interval_overlap_us(gap.start_us, gap.end_us, cp_intervals)
+            ov = interval_overlap_us(gap.start_us, gap.end_us, cp_intervals)
             gap.cp_overlap_ratio = (ov / gap.dur_us) if gap.dur_us > 0 else 0.0
             gap.on_critical_path = gap.cp_overlap_ratio >= 0.3
 
         # 3. Align DataLoader wait intervals with critical path
         ir.dataloader_cp_us = sum(
-            _interval_overlap_us(s, e, cp_intervals) for s, e in tl_res.dataloader_intervals
+            interval_overlap_us(s, e, cp_intervals) for s, e in tl_res.dataloader_intervals
         )
-
-
-def _interval_overlap_us(start: float, end: float, sorted_intervals: List[Tuple[float, float]]) -> float:
-    if end <= start or not sorted_intervals:
-        return 0.0
-    total = 0.0
-    for s, e in sorted_intervals:
-        if e <= start:
-            continue
-        if s >= end:
-            break
-        ov = min(end, e) - max(start, s)
-        if ov > 0:
-            total += ov
-    return total

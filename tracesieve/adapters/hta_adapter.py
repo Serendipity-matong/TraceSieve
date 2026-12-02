@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-from ..loader import ensure_sibling_engines_on_path, pick_steady_state_step
+from ..core.loader import ensure_sibling_engines_on_path, pick_steady_state_step
 from ..schema import CriticalPathInfo, StragglerInfo, TraceCapabilities
 
 
