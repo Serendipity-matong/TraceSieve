@@ -1,0 +1,447 @@
+"""Core E2E tests: Ragged Loop, Sync Drain, Launch Overhead, Call-Site normalization, and A/B diff."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tracesieve import analyze_trace, compare_traces
+from tracesieve.reporter import render_comparison_markdown, render_markdown_report
+
+
+def _build_occ4d_baseline_trace(path: Path) -> Path:
+    """Synthetic PyTorch Kineto trace mimicking Occ4D variable-length single_loss + sync + DataLoader wait."""
+    events = []
+    t = 1_000_000.0
+    pid_cpu = 100
+    tid_main = 100
+    pid_gpu = 0
+    stream = 7
+
+    # 1. DataLoader wait (25 ms GPU starvation at start of step)
+    events.append(
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": "enumerate(DataLoader)#_MultiProcessingDataLoaderIter.__next__",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t,
+            "dur": 25_000.0,
+        }
+    )
+    t += 25_000.0
+
+    # 2. Variable-length sequential loop: single_loss called 24 times with distinct shapes
+    loop_start = t
+    corr = 100
+    for i in range(24):
+        n_pts = 17 + i * 13
+        op_ts = t
+        op_dur = 60.0
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::cross_entropy_loss",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": op_ts,
+                "dur": op_dur,
+                "args": {"External id": corr, "Input Dims": [[n_pts, 16], [n_pts]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": op_ts + 25.0,
+                "dur": 12.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "nll_loss_forward_reduce_cuda_kernel_2d",
+                "pid": pid_gpu,
+                "tid": stream,
+                "ts": op_ts + 40.0,
+                "dur": 15.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 90.0
+        corr += 1
+
+    events.append(
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "occ4d/losses.py(88): compute_single_loss",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": loop_start - 5.0,
+            "dur": (t - loop_start) + 10.0,
+        }
+    )
+
+    # 3. Implicit host-device sync drain starting while GPU is still finishing
+    sync_ts = t - 48.0
+    events.append(
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "occ4d/refine.py(142): filter_valid_patches",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": sync_ts - 5.0,
+            "dur": 8_050.0,
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cuda_runtime",
+            "name": "cudaStreamSynchronize",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": sync_ts,
+            "dur": 8_000.0,
+            "args": {"correlation": corr},
+        }
+    )
+    corr += 1
+    gemm_op_ts = sync_ts + 8_010.0
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "aten::mm",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": gemm_op_ts,
+            "dur": 40.0,
+            "args": {"External id": corr, "Input Dims": [[2048, 1024], [1024, 1024]]},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cuda_runtime",
+            "name": "cudaLaunchKernel",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": gemm_op_ts + 10.0,
+            "dur": 10.0,
+            "args": {"correlation": corr, "External id": corr},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "ampere_bf16_gemm_kernel",
+            "pid": pid_gpu,
+            "tid": stream,
+            "ts": gemm_op_ts + 30.0,
+            "dur": 12_000.0,
+            "args": {"correlation": corr, "External id": corr, "stream": stream},
+        }
+    )
+
+    path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    return path
+
+
+def _build_occ4d_optimized_trace(path: Path) -> Path:
+    """Synthetic trace after Ragged Patch + Padding parallelization and removing sync."""
+    events = []
+    t = 1_000_000.0
+    pid_cpu = 100
+    tid_main = 100
+    pid_gpu = 0
+    stream = 7
+    corr = 200
+
+    events.append(
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "occ4d/losses.py(110): compute_ragged_padded_loss",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t,
+            "dur": 80.0,
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "aten::cross_entropy_loss",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t + 5.0,
+            "dur": 40.0,
+            "args": {"External id": corr, "Input Dims": [[24, 320, 16], [24, 320]]},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cuda_runtime",
+            "name": "cudaLaunchKernel",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t + 20.0,
+            "dur": 10.0,
+            "args": {"correlation": corr, "External id": corr},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "nll_loss_forward_reduce_cuda_kernel_2d",
+            "pid": pid_gpu,
+            "tid": stream,
+            "ts": t + 40.0,
+            "dur": 300.0,
+            "args": {"correlation": corr, "External id": corr, "stream": stream},
+        }
+    )
+    corr += 1
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": "aten::mm",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t + 90.0,
+            "dur": 30.0,
+            "args": {"External id": corr, "Input Dims": [[2048, 1024], [1024, 1024]]},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "cuda_runtime",
+            "name": "cudaLaunchKernel",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": t + 100.0,
+            "dur": 10.0,
+            "args": {"correlation": corr, "External id": corr},
+        }
+    )
+    events.append(
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "ampere_bf16_gemm_kernel",
+            "pid": pid_gpu,
+            "tid": stream,
+            "ts": t + 345.0,
+            "dur": 12_000.0,
+            "args": {"correlation": corr, "External id": corr, "stream": stream},
+        }
+    )
+
+    path.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+    return path
+
+
+def test_detects_ragged_loop_sync_and_dataloader(tmp_path: Path) -> None:
+    base_file = _build_occ4d_baseline_trace(tmp_path / "occ4d_baseline.json")
+    report = analyze_trace(base_file, use_hta=False)
+
+    categories = {f.category for f in report.findings}
+    assert "RAGGED_LOOP" in categories
+    assert "SYNC_DRAIN" in categories
+    assert "DATALOADER_STARVATION" in categories
+
+    ragged = next(f for f in report.findings if f.category == "RAGGED_LOOP")
+    assert ragged.evidence["total_op_calls"] == 24
+    assert ragged.evidence["max_unique_shapes"] == 24
+    assert any("CUDA Graphs" in a for a in ragged.anti_recommendations)
+
+    md = render_markdown_report(report)
+    assert "TraceSieve Diagnosis Report" in md
+    assert "RAGGED_LOOP" in md
+
+
+def test_ab_comparison_resolves_bottlenecks(tmp_path: Path) -> None:
+    base_file = _build_occ4d_baseline_trace(tmp_path / "baseline.json")
+    opt_file = _build_occ4d_optimized_trace(tmp_path / "optimized.json")
+
+    comp = compare_traces(
+        base_file,
+        opt_file,
+        baseline_label="Occ4D Single Loss",
+        candidate_label="Occ4D Ragged Padding",
+        use_hta=False,
+    )
+    assert "RAGGED_LOOP" in comp.resolved_categories
+    assert "SYNC_DRAIN" in comp.resolved_categories
+    assert "DATALOADER_STARVATION" in comp.resolved_categories
+
+    md = render_comparison_markdown(comp)
+    assert "Occ4D Single Loss" in md
+    assert "Occ4D Ragged Padding" in md
+
+
+def test_detects_cpu_launch_overhead_starvation(tmp_path: Path) -> None:
+    """Static-shape eager small-kernel workload should trigger LAUNCH_OVERHEAD with CUDA Graph advice."""
+    events = []
+    t = 2_000_000.0
+    pid_cpu = 200
+    tid_main = 200
+    pid_gpu = 0
+    stream = 7
+    corr = 500
+
+    for _ in range(40):
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::add",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t,
+                "dur": 90.0,
+                "args": {"External id": corr, "Input Dims": [[32, 256], [32, 256]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t + 75.0,
+                "dur": 10.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "vectorized_elementwise_kernel_add",
+                "pid": pid_gpu,
+                "tid": stream,
+                "ts": t + 95.0,
+                "dur": 12.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 130.0
+        corr += 1
+
+    trace_file = tmp_path / "small_eager.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    categories = {f.category for f in report.findings}
+    assert "LAUNCH_OVERHEAD" in categories
+    assert "RAGGED_LOOP" not in categories
+
+    launch_finding = next(f for f in report.findings if f.category == "LAUNCH_OVERHEAD")
+    assert launch_finding.evidence["static_shape_friendly"] is True
+    assert launch_finding.evidence["starved_idle_pct"] >= 70.0
+    assert any("CUDA Graph" in r or "reduce-overhead" in r for r in launch_finding.recommendations)
+
+
+def test_call_site_strips_addresses_and_skips_builtins(tmp_path: Path) -> None:
+    """Distinct `at 0x...` Tensor addresses on `<built-in method>` frames must collapse into one call site."""
+    events = []
+    t = 3_000_000.0
+    pid_cpu = 300
+    tid_main = 300
+    pid_gpu = 0
+    stream = 7
+    corr = 800
+    loop_start = t
+
+    for i in range(16):
+        n_pts = 32 + i * 11
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": f"<built-in method softmax of Tensor object at 0x7ce279d2{i:04x}>",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t - 2.0,
+                "dur": 58.0,
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "aten::_softmax",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t,
+                "dur": 50.0,
+                "args": {"External id": corr, "Input Dims": [[n_pts, 64]]},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "pid": pid_cpu,
+                "tid": tid_main,
+                "ts": t + 20.0,
+                "dur": 10.0,
+                "args": {"correlation": corr, "External id": corr},
+            }
+        )
+        events.append(
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "cunn_SoftMaxForward",
+                "pid": pid_gpu,
+                "tid": stream,
+                "ts": t + 35.0,
+                "dur": 14.0,
+                "args": {"correlation": corr, "External id": corr, "stream": stream},
+            }
+        )
+        t += 80.0
+        corr += 1
+
+    events.append(
+        {
+            "ph": "X",
+            "cat": "python_function",
+            "name": "occ4d/refine.py(64): refine_patches",
+            "pid": pid_cpu,
+            "tid": tid_main,
+            "ts": loop_start - 10.0,
+            "dur": (t - loop_start) + 20.0,
+        }
+    )
+
+    trace_file = tmp_path / "builtin_addr_loop.json"
+    trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    report = analyze_trace(trace_file, use_hta=False)
+    ragged = [f for f in report.findings if f.category == "RAGGED_LOOP"]
+    assert len(ragged) == 1
+    assert ragged[0].evidence["total_op_calls"] == 16
+    assert "0x" not in ragged[0].evidence["call_site"]
+    assert "<built-in" not in ragged[0].evidence["call_site"]
+    assert "occ4d/refine.py(64): refine_patches" in ragged[0].evidence["call_site"]
