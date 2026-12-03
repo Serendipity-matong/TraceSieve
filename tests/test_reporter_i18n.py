@@ -1,9 +1,13 @@
-"""Tests for Chinese (`zh`) and English (`en`) Markdown report rendering."""
+"""Tests for Chinese (`zh`) and English (`en`) Markdown report rendering and CLI `--lang` option."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
+from tracesieve.cli import main as cli_main
 from tracesieve.reporter import render_comparison_markdown, render_markdown_report
 from tracesieve.schema import (
     CheckpointProfile,
@@ -294,3 +298,59 @@ def test_render_chinese_comparison_report() -> None:
     assert "DATALOADER_STARVATION" in md_zh
     assert "仍存在瓶颈" in md_zh
     assert "新引入瓶颈" in md_zh
+
+
+def test_cli_lang_zh_analyze_and_diff(tmp_path: Path) -> None:
+    """CLI `--lang zh` must write full Chinese diagnosis and A/B comparison Markdown reports."""
+    events_a = [
+        {
+            "ph": "X",
+            "cat": "user_annotation",
+            "name": "enumerate(DataLoader)#_MultiProcessingDataLoaderIter.__next__",
+            "pid": 100,
+            "tid": 100,
+            "ts": 1_000_000.0,
+            "dur": 30_000.0,
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "ampere_bf16_gemm_kernel",
+            "pid": 0,
+            "tid": 7,
+            "ts": 1_030_050.0,
+            "dur": 10_000.0,
+            "args": {"correlation": 1, "stream": 7},
+        },
+    ]
+    events_b = [
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "ampere_bf16_gemm_kernel",
+            "pid": 0,
+            "tid": 7,
+            "ts": 1_000_000.0,
+            "dur": 10_000.0,
+            "args": {"correlation": 1, "stream": 7},
+        }
+    ]
+    fa = tmp_path / "base.json"
+    fb = tmp_path / "opt.json"
+    fa.write_text(json.dumps({"traceEvents": events_a}), encoding="utf-8")
+    fb.write_text(json.dumps({"traceEvents": events_b}), encoding="utf-8")
+
+    out_md = tmp_path / "report_zh.md"
+    rc1 = cli_main(["analyze", str(fa), "--no-hta", "--lang", "zh", "-o", str(out_md)])
+    assert rc1 == 0
+    txt = out_md.read_text(encoding="utf-8")
+    assert "# TraceSieve 性能诊断报告" in txt
+    assert "DataLoader 主线程等待导致 GPU 饿死" in txt
+
+    diff_md = tmp_path / "diff_zh.md"
+    rc2 = cli_main(["diff", str(fa), str(fb), "--no-hta", "--lang", "zh", "-o", str(diff_md)])
+    assert rc2 == 0
+    diff_txt = diff_md.read_text(encoding="utf-8")
+    assert "# TraceSieve A/B 性能对比报告" in diff_txt
+    assert "总分析窗口耗时" in diff_txt
+    assert "已消除瓶颈" in diff_txt

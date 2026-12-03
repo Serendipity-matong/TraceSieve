@@ -20,6 +20,8 @@ st.caption(
 
 mode = st.sidebar.radio("Mode", ["Single / Multi-Rank Diagnosis", "A/B Before vs. After Diff"])
 use_hta = st.sidebar.checkbox("Enable HTA Critical Path & Straggler", value=True)
+report_lang_label = st.sidebar.selectbox("Report Language / 报告语言", ["中文", "English"])
+report_lang = "zh" if report_lang_label == "中文" else "en"
 
 
 def _save_uploads(files, target_dir: Path) -> Path:
@@ -60,9 +62,13 @@ if mode == "Single / Multi-Rank Diagnosis":
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        md = render_markdown_report(report)
+        md = render_markdown_report(report, lang=report_lang)
         st.markdown(md)
-        st.download_button("Download Markdown Report", md, file_name="tracesieve_report.md")
+        st.download_button(
+            "Download Markdown Report",
+            md,
+            file_name=f"tracesieve_report_{report_lang}.md",
+        )
         st.download_button(
             "Download JSON Report",
             report.model_dump_json(indent=2),
@@ -96,6 +102,10 @@ else:
                 c_target = _save_uploads(cand_files, cand_dir)
                 comp = compare_traces(b_target, c_target, use_hta=use_hta)
 
-        md = render_comparison_markdown(comp)
+        md = render_comparison_markdown(comp, lang=report_lang)
         st.markdown(md)
-        st.download_button("Download Comparison Markdown", md, file_name="tracesieve_diff.md")
+        st.download_button(
+            "Download Comparison Markdown",
+            md,
+            file_name=f"tracesieve_diff_{report_lang}.md",
+        )

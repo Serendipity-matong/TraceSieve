@@ -23,6 +23,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--step", type=int, default=None, help="Target ProfilerStep ID")
     p_analyze.add_argument("--annotation", type=str, default=None, help="Custom HTA critical path annotation name")
     p_analyze.add_argument("--no-hta", action="store_true", help="Disable HTA macro analysis")
+    p_analyze.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="Report language: 'en' (English) or 'zh' (Chinese)",
+    )
     p_analyze.add_argument("-o", "--output", type=str, default=None, help="Write Markdown report to file")
     p_analyze.add_argument("--json", dest="json_out", type=str, default=None, help="Write full JSON report to file")
 
@@ -32,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--baseline-label", default="Baseline", help="Label for baseline trace")
     p_diff.add_argument("--candidate-label", default="Optimized", help="Label for candidate trace")
     p_diff.add_argument("--no-hta", action="store_true", help="Disable HTA macro analysis")
+    p_diff.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="Report language: 'en' (English) or 'zh' (Chinese)",
+    )
     p_diff.add_argument("-o", "--output", type=str, default=None, help="Write Markdown comparison report to file")
     return parser
 
@@ -48,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             annotation=args.annotation,
             use_hta=not args.no_hta,
         )
-        md = render_markdown_report(report)
+        md = render_markdown_report(report, lang=args.lang)
         if args.output:
             Path(args.output).write_text(md, encoding="utf-8")
             print(f"Markdown report written to: {args.output}")
@@ -67,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             candidate_label=args.candidate_label,
             use_hta=not args.no_hta,
         )
-        md = render_comparison_markdown(comp)
+        md = render_comparison_markdown(comp, lang=args.lang)
         if args.output:
             Path(args.output).write_text(md, encoding="utf-8")
             print(f"Comparison report written to: {args.output}")
