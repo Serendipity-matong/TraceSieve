@@ -1,0 +1,296 @@
+"""Tests for Chinese (`zh`) and English (`en`) Markdown report rendering."""
+
+from __future__ import annotations
+
+import pytest
+
+from tracesieve.reporter import render_comparison_markdown, render_markdown_report
+from tracesieve.schema import (
+    CheckpointProfile,
+    CheckpointSaveRecord,
+    ComparisonMetricDiff,
+    ComparisonReport,
+    ComputeDirectionProfile,
+    ComputeFamilyProfile,
+    ComputePathProfile,
+    DataLoaderProfile,
+    DiagnosisReport,
+    Finding,
+    KernelMatchStat,
+    Severity,
+    StepSummary,
+    UnifiedTraceIR,
+    WorkerBatchRecord,
+)
+
+
+def test_render_chinese_report_covers_all_sections_and_findings() -> None:
+    """Chinese report must localize headings, tables, breakdown subsections, and all finding prose."""
+    ir = UnifiedTraceIR(
+        source_paths=["rank0.json"],
+        step_summary=StepSummary(
+            total_time_us=10_000_000.0,
+            compute_us=5_000_000.0,
+            exposed_comm_us=1_500_000.0,
+            true_idle_us=3_500_000.0,
+        ),
+        compute_path_profile=ComputePathProfile(
+            families=[
+                ComputeFamilyProfile(
+                    family="spconv",
+                    backend="spconv",
+                    forward=ComputeDirectionProfile(
+                        direction="forward",
+                        op_total_gpu_us=2_000_000.0,
+                        all_linked_kernel_count=40,
+                        scalar_simt_kernel_count=20,
+                        scalar_simt_total_us=1_500_000.0,
+                        scalar_simt_kernels=[
+                            KernelMatchStat(
+                                kernel_name="cumm::conv::main::Simt_f32_fprop",
+                                count=20,
+                                total_us=1_500_000.0,
+                                avg_us=75_000.0,
+                                exec_path="scalar_simt",
+                            )
+                        ],
+                    ),
+                    backward=ComputeDirectionProfile(
+                        direction="backward",
+                        op_total_gpu_us=4_430_000.0,
+                        all_linked_kernel_count=60,
+                        scalar_simt_kernel_count=40,
+                        scalar_simt_total_us=3_200_000.0,
+                        scalar_simt_kernels=[
+                            KernelMatchStat(
+                                kernel_name="cumm::conv::main::Simt_f32_dgrad",
+                                count=40,
+                                total_us=3_200_000.0,
+                                avg_us=80_000.0,
+                                exec_path="scalar_simt",
+                            )
+                        ],
+                    ),
+                    total_scalar_simt_kernel_count=60,
+                    total_scalar_simt_us=4_700_000.0,
+                    total_family_gpu_us=6_430_000.0,
+                )
+            ],
+            total_scalar_simt_kernel_count=60,
+            total_scalar_simt_us=4_700_000.0,
+        ),
+        checkpoint_profile=CheckpointProfile(
+            save_count=4,
+            total_save_us=3_680_000.0,
+            min_save_us=890_000.0,
+            median_save_us=910_000.0,
+            max_save_us=970_000.0,
+            total_d2h_us=480_000.0,
+            total_io_write_us=2_600_000.0,
+            total_gpu_idle_us=3_200_000.0,
+            profiled_step_count=4,
+            saves_per_step_ratio=1.0,
+            saves=[
+                CheckpointSaveRecord(start_us=0.0, end_us=900_000.0, dur_us=900_000.0, call_site="save_checkpoint")
+            ],
+        ),
+        dataloader_profile=DataLoaderProfile(
+            main_wait_count=5,
+            main_wait_us=14_110.0,
+            main_gpu_idle_us=2_500.0,
+            worker_pids=["2001", "2002"],
+            worker_batch_count=5,
+            worker_fetch_min_us=3_200_000.0,
+            worker_fetch_median_us=4_100_000.0,
+            worker_fetch_max_us=5_470_000.0,
+            get_data_info_share_min_pct=70.0,
+            get_data_info_share_max_pct=90.0,
+            slowest_batch=WorkerBatchRecord(
+                batch_id=50,
+                worker_pid="2002",
+                fetch_us=5_470_000.0,
+                get_data_info_us=4_900_000.0,
+                top_inner_op="BufferedReader.read",
+                top_inner_us=4_200_000.0,
+                hotspot_chain="dataset/get_data_info -> read_json -> BufferedReader.read",
+            ),
+        ),
+    )
+
+    findings = [
+        Finding(
+            id="SCALAR_COMPUTE_PATH_1",
+            category="SCALAR_COMPUTE_PATH",
+            title="en title",
+            severity=Severity.P0,
+            estimated_step_gain_ms=1880.0,
+            summary="en summary",
+            root_cause="en root",
+            evidence={
+                "compute_family": "spconv",
+                "backend": "spconv",
+                "total_scalar_simt_kernel_count": 60,
+                "total_scalar_simt_ms": 4700.0,
+                "total_family_gpu_ms": 6430.0,
+                "scalar_simt_window_share_pct": 47.0,
+                "forward": {
+                    "scalar_simt_kernel_count": 20,
+                    "scalar_simt_total_ms": 1500.0,
+                    "op_total_gpu_ms": 2000.0,
+                    "scalar_simt_share_of_op_gpu_pct": 75.0,
+                },
+                "backward": {
+                    "scalar_simt_kernel_count": 40,
+                    "scalar_simt_total_ms": 3200.0,
+                    "op_total_gpu_ms": 4430.0,
+                    "scalar_simt_share_of_op_gpu_pct": 72.2,
+                },
+            },
+        ),
+        Finding(
+            id="CHECKPOINT_OVERHEAD_1",
+            category="CHECKPOINT_OVERHEAD",
+            title="en ckpt",
+            severity=Severity.P0,
+            estimated_step_gain_ms=3312.0,
+            summary="en ckpt summary",
+            root_cause="en ckpt root",
+            evidence={
+                "save_count": 4,
+                "profiled_step_count": 4,
+                "saves_per_step_ratio": 1.0,
+                "per_save_min_s": 0.89,
+                "per_save_median_s": 0.91,
+                "per_save_max_s": 0.97,
+                "total_save_s": 3.68,
+                "window_share_pct": 36.8,
+                "total_d2h_ms": 480.0,
+                "total_io_write_ms": 2600.0,
+                "total_gpu_idle_s": 3.2,
+            },
+        ),
+        Finding(
+            id="DATALOADER_WORKER_BOTTLENECK_1",
+            category="DATALOADER_WORKER_BOTTLENECK",
+            title="Slow DataLoader worker reads (3.20s–5.47s/batch; main-thread fetch fast in this window)",
+            severity=Severity.P0,
+            estimated_step_gain_ms=2050.0,
+            summary="en worker summary",
+            root_cause="en worker root",
+            evidence={
+                "main_wait_count": 5,
+                "main_wait_ms": 14.11,
+                "main_gpu_idle_ms": 2.5,
+                "worker_count": 2,
+                "worker_batch_count": 5,
+                "worker_fetch_min_s": 3.2,
+                "worker_fetch_median_s": 4.1,
+                "worker_fetch_max_s": 5.47,
+                "get_data_info_share_pct_range": [70.0, 90.0],
+                "slowest_batch": {
+                    "batch_id": 50,
+                    "worker_pid": "2002",
+                    "fetch_s": 5.47,
+                    "get_data_info_s": 4.9,
+                    "get_data_info_pct": 89.6,
+                    "io_read_s": 4.2,
+                    "top_inner_op": "BufferedReader.read",
+                    "top_inner_self_s": 4.2,
+                    "hotspot_chain": "dataset/get_data_info -> read_json -> BufferedReader.read",
+                },
+            },
+        ),
+        Finding(
+            id="CUSTOM_DETECTOR_1",
+            category="CUSTOM_USER_RULE",
+            title="Custom fallback title",
+            severity=Severity.P2,
+            estimated_step_gain_ms=5.0,
+            summary="Custom fallback summary",
+            root_cause="Custom fallback root cause",
+            recommendations=["Custom rec"],
+        ),
+    ]
+
+    rep = DiagnosisReport(ir=ir, findings=findings)
+    md_zh = render_markdown_report(rep, lang="zh")
+
+    assert "# TraceSieve 性能诊断报告" in md_zh
+    assert "## 1. 总览" in md_zh
+    assert "### 计算执行路径拆解（标量/SIMT vs. 算子关联总 GPU 耗时）" in md_zh
+    assert "实际利用率需通过硬件性能计数器" in md_zh
+    assert "### Checkpoint 保存开销" in md_zh
+    assert "### DataLoader 主线程 vs. Worker 拆解" in md_zh
+    assert "前向与反向均命中非 Tensor Core 标量/SIMT kernel" in md_zh
+    assert "SPCONV_ALLOW_TF32 = True" in md_zh
+    assert "高频 Checkpoint 保存累计耗时 3.68s" in md_zh
+    assert "DataLoader Worker 备料缓慢" in md_zh
+    assert "本次窗口内主线程取数很快" in md_zh
+    # Custom unknown category should gracefully preserve original text
+    assert "Custom fallback title" in md_zh
+
+    with pytest.raises(ValueError):
+        render_markdown_report(rep, lang="fr")
+
+
+def test_render_chinese_comparison_report() -> None:
+    """Chinese A/B comparison report must localize headings, metric labels, and finding deltas."""
+    base_rep = DiagnosisReport(
+        ir=UnifiedTraceIR(
+            source_paths=["baseline.json"],
+            step_summary=StepSummary(
+                total_time_us=40_000.0,
+                compute_us=10_000.0,
+                exposed_comm_us=5_000.0,
+                true_idle_us=25_000.0,
+            ),
+        ),
+        findings=[],
+    )
+    cand_rep = DiagnosisReport(
+        ir=UnifiedTraceIR(
+            source_paths=["optimized.json"],
+            step_summary=StepSummary(
+                total_time_us=20_000.0,
+                compute_us=10_000.0,
+                exposed_comm_us=0.0,
+                true_idle_us=10_000.0,
+            ),
+        ),
+        findings=[],
+    )
+    comp = ComparisonReport(
+        baseline_label="baseline.json",
+        candidate_label="optimized.json",
+        baseline_report=base_rep,
+        candidate_report=cand_rep,
+        metric_diffs=[
+            ComparisonMetricDiff(
+                metric="Total Window Time",
+                baseline=40.0,
+                candidate=20.0,
+                delta=-20.0,
+                delta_pct=-50.0,
+                unit="ms",
+            ),
+            ComparisonMetricDiff(
+                metric="True GPU Idle Time",
+                baseline=25.0,
+                candidate=10.0,
+                delta=-15.0,
+                delta_pct=-60.0,
+                unit="ms",
+            ),
+        ],
+        resolved_categories=["DATALOADER_STARVATION"],
+        remaining_categories=["LAUNCH_OVERHEAD"],
+        new_categories=[],
+    )
+    md_zh = render_comparison_markdown(comp, lang="zh")
+    assert "# TraceSieve A/B 性能对比报告" in md_zh
+    assert "总分析窗口耗时" in md_zh
+    assert "真实 GPU 空闲耗时" in md_zh
+    assert "已消除瓶颈" in md_zh
+    assert "DATALOADER_STARVATION" in md_zh
+    assert "仍存在瓶颈" in md_zh
+    assert "新引入瓶颈" in md_zh
