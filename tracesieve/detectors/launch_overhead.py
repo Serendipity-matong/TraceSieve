@@ -17,7 +17,7 @@ from ..schema import Finding, IdleGapRecord, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
 _STARVATION_LABELS = frozenset(
-    {"CPU_OP_DOMINATED", "LAUNCH_DOMINATED", "UNTRACED_DOMINATED"}
+    {"CPU_OP_DOMINATED", "LAUNCH_DOMINATED", "RUNTIME_DOMINATED", "UNTRACED_DOMINATED"}
 )
 
 

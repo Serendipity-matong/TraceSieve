@@ -4,6 +4,7 @@ from .base import BaseDetector
 from .checkpoint import CheckpointOverheadDetector
 from .compute_path import ScalarComputePathDetector
 from .dataloader import DataLoaderStarvationDetector
+from .gpu_wait import GpuWaitDetector
 from .launch_overhead import LaunchOverheadDetector
 from .ragged_loop import RaggedLoopDetector
 from .roofline_op import RooflineOpDetector
@@ -17,6 +18,7 @@ DEFAULT_DETECTORS = [
     CheckpointOverheadDetector(),
     DataLoaderStarvationDetector(),
     LaunchOverheadDetector(),
+    GpuWaitDetector(),
     StragglerCommDetector(),
     RooflineOpDetector(),
 ]
@@ -26,6 +28,7 @@ __all__ = [
     "CheckpointOverheadDetector",
     "DEFAULT_DETECTORS",
     "DataLoaderStarvationDetector",
+    "GpuWaitDetector",
     "LaunchOverheadDetector",
     "RaggedLoopDetector",
     "RooflineOpDetector",

@@ -89,9 +89,12 @@ class IdleGapRecord(BaseModel):
     start_us: float
     end_us: float
     dur_us: float
-    label: str  # CPU_OP_DOMINATED, LAUNCH_DOMINATED, RUNTIME_DOMINATED, UNTRACED_DOMINATED, etc.
+    label: str  # CPU_OP_DOMINATED, LAUNCH_DOMINATED, RUNTIME_DOMINATED, UNTRACED_DOMINATED, UNEXPLAINED_GPU_WAIT, etc.
+    sub_label: Optional[str] = None
     drain_type: str = "starved"  # sync_drain | starved | unknown
     sync_call_name: Optional[str] = None
+    top_runtime: Optional[str] = None
+    submit_latency_us: float = 0.0
     covering_cpu_op: Optional[str] = None
     call_stack: Optional[str] = None
     on_critical_path: bool = False

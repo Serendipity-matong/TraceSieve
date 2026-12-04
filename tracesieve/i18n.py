@@ -16,6 +16,7 @@ CATEGORY_LABELS_ZH: Dict[str, str] = {
     "DATALOADER_STARVATION": "DataLoader 主线程饿死",
     "DATALOADER_WORKER_BOTTLENECK": "DataLoader Worker 备料瓶颈",
     "LAUNCH_OVERHEAD": "CPU 发射/调度瓶颈",
+    "GPU_QUEUE_WAIT": "GPU 队列挂起 / 跨流事件等待",
     "STRAGGLER_COMM": "集合通信暴露 / 慢卡拖尾",
     "ROOFLINE_OP": "热点计算/访存算子",
 }
@@ -82,6 +83,8 @@ def localize_finding(
         return _zh_sync_drain(f, ev)
     if cat == "LAUNCH_OVERHEAD":
         return _zh_launch_overhead(f, ev)
+    if cat == "GPU_QUEUE_WAIT":
+        return _zh_gpu_wait(f, ev)
     if cat == "STRAGGLER_COMM":
         return _zh_straggler_comm(f, ev)
     if cat == "ROOFLINE_OP":
@@ -396,6 +399,47 @@ def _zh_launch_overhead(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, 
         ]
         anti = ["在动态形状未分桶/对齐前避免直接开启静态 CUDA Graph，否则会导致图捕获失败或反复重捕获。"]
     return title, summary, root_cause, recs, anti
+
+
+def _zh_gpu_wait(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, List[str], List[str]]:
+    idle_ms = float(ev.get("wait_idle_ms", 0.0))
+    pct = float(ev.get("wait_idle_pct", 0.0))
+    cnt = int(ev.get("gap_count", 0))
+    sub_ms = float(ev.get("submit_latency_ms", 0.0))
+    top_rt = ev.get("top_runtime")
+    is_sw = bool(ev.get("is_stream_wait"))
+
+    if is_sw:
+        rt_note = f"；前置 `{top_rt}`" if top_rt else ""
+        title = f"GPU 队列/跨流事件挂起导致空闲（{idle_ms:.2f}ms，占窗口 {pct:.1f}%{rt_note}）"
+        summary = (
+            f"检测到 {cnt} 段 GPU 队列挂起空泡，累计 {idle_ms:.2f}ms（占窗口 {pct:.1f}%，"
+            f"kernel 提交到开始执行延迟 {sub_ms:.2f}ms）"
+            + (f"，前置运行时调用为 `{top_rt}`。" if top_rt else "。")
+            + "主机侧其实早已完成 kernel 入队，GPU 是在等待上游跨流/外部事件，并非 CPU 发射饿死。"
+        )
+        root_cause = (
+            "已入队的 GPU kernel 被跨流或外部事件依赖阻塞（如 `cudaStreamWaitEvent`/`hipStreamWaitEvent`）。"
+            "常见于计算流/传输流/通信流之间的生产-消费失衡、上游集合通信或流水线阶段延迟，或单步切片 trace 开头等待前序未收录 step 的遗留事件。"
+        )
+        recs = [
+            "检查 `cudaStreamWaitEvent`/`hipStreamWaitEvent` 对应的上游生产流或上游 rank（如通信流、异步 H2D/D2H 拷贝流、前序流水线阶段）。",
+            "避免在已被上游事件阻塞的 stream 上追加同步主机操作（如阻塞式 D2H 拷贝），否则会把 CPU 发射线程一并拖住。",
+            "若该 trace 为单步切片，先确认开头的 `StreamWaitEvent` 是否仅在等待上一个未收录 step 收尾，避免误判为稳态瓶颈。",
+        ]
+        anti = [
+            "不要误判为 CPU 发射瓶颈——kernel 早已由主机提交（`submit_latency` 占主导），单纯开启 CUDA Graph 无法消除上游跨流或前序事件等待。",
+        ]
+        return title, summary, root_cause, recs, anti
+
+    title = f"未归属 GPU 空闲空泡（{idle_ms:.2f}ms，占窗口 {pct:.1f}%）"
+    summary = f"检测到 {cnt} 段未归属 GPU 空闲空泡，累计 {idle_ms:.2f}ms（占窗口 {pct:.1f}%），期间无对应的主机发射或同步事件。"
+    root_cause = "GPU 在较长时间内处于空闲且无主机侧发射或同步事件记录——常见于在线推理请求间歇、未开启全线程采集的宿主阻塞，或 profiler 采集边界。"
+    recs = [
+        "核查采集窗口是否包含了在线服务请求间隙或 profiler warmup/teardown 边界。",
+        "开启 `with_stack=True` 与 CPU 活动采集，确认是否存在未被 trace 覆盖的宿主机线程阻塞。",
+    ]
+    return title, summary, root_cause, recs, []
 
 
 def _zh_straggler_comm(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, List[str], List[str]]:

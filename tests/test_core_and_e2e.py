@@ -445,3 +445,67 @@ def test_call_site_strips_addresses_and_skips_builtins(tmp_path: Path) -> None:
     assert "0x" not in ragged[0].evidence["call_site"]
     assert "<built-in" not in ragged[0].evidence["call_site"]
     assert "occ4d/refine.py(64): refine_patches" in ragged[0].evidence["call_site"]
+
+
+def test_gpu_wait_detector_surfaces_queued_stream_wait_and_runtime_starvation() -> None:
+    """High-share UNEXPLAINED_GPU_WAIT (StreamWaitEvent) must emit GPU_QUEUE_WAIT; non-sync RUNTIME_DOMINATED goes to LAUNCH_OVERHEAD."""
+    from tracesieve.detectors.gpu_wait import GpuWaitDetector
+    from tracesieve.detectors.launch_overhead import LaunchOverheadDetector
+    from tracesieve.reporter import render_markdown_report
+    from tracesieve.schema import DiagnosisReport, IdleGapRecord, StepSummary, UnifiedTraceIR
+
+    # Case 1: Queued GPU stream wait behind a cross-stream event dependency
+    ir_wait = UnifiedTraceIR(
+        source_paths=["stream_wait_trace.json"],
+        step_summary=StepSummary(total_time_us=500_000.0, compute_us=100_000.0, true_idle_us=400_000.0),
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=0,
+                start_us=0.0,
+                end_us=380_000.0,
+                dur_us=380_000.0,
+                label="UNEXPLAINED_GPU_WAIT",
+                sub_label="unqueued",
+                drain_type="starved",
+                top_runtime="cudaStreamWaitEvent",
+                submit_latency_us=379_500.0,
+                covering_cpu_op="aten::copy_",
+                call_stack="trainer.py(120): step -> aten::copy_",
+            )
+        ],
+    )
+    wait_findings = GpuWaitDetector().detect(ir_wait)
+    assert len(wait_findings) == 1
+    wf = wait_findings[0]
+    assert wf.category == "GPU_QUEUE_WAIT"
+    assert wf.severity.value == "P0"
+    assert wf.evidence["is_stream_wait"] is True
+    assert wf.evidence["top_runtime"] == "cudaStreamWaitEvent"
+    assert "cudaStreamWaitEvent" in wf.title
+    assert LaunchOverheadDetector().detect(ir_wait) == []
+
+    md_zh = render_markdown_report(DiagnosisReport(ir=ir_wait, findings=wait_findings), lang="zh")
+    assert "GPU 队列/跨流事件挂起导致空闲" in md_zh
+    assert "cudaStreamWaitEvent" in md_zh
+
+    # Case 2: Non-sync RUNTIME_DOMINATED should be captured by LaunchOverheadDetector
+    ir_rt = UnifiedTraceIR(
+        source_paths=["runtime_overhead.json"],
+        step_summary=StepSummary(total_time_us=100_000.0, compute_us=50_000.0, true_idle_us=50_000.0),
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=1,
+                start_us=0.0,
+                end_us=40_000.0,
+                dur_us=40_000.0,
+                label="RUNTIME_DOMINATED",
+                drain_type="starved",
+                top_runtime="cudaGetDeviceProperties",
+                covering_cpu_op="model.py(10): forward",
+            )
+        ],
+    )
+    lo_findings = LaunchOverheadDetector().detect(ir_rt)
+    assert len(lo_findings) == 1
+    assert lo_findings[0].category == "LAUNCH_OVERHEAD"
+    assert GpuWaitDetector().detect(ir_rt) == []

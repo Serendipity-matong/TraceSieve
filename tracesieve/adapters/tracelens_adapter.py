@@ -149,10 +149,9 @@ def _run_with_tracelens(
             )
             covering_op = g.get("covering_op") or g.get("top_op") or g.get("launch_parent_op")
             sync_name = g.get("sync_event_name")
-            if not sync_name:
-                top_rt = g.get("top_runtime")
-                if top_rt and str(top_rt) in SYNC_CALL_NAMES:
-                    sync_name = str(top_rt)
+            top_rt = g.get("top_runtime")
+            if not sync_name and top_rt and str(top_rt) in SYNC_CALL_NAMES:
+                sync_name = str(top_rt)
             result.idle_gaps.append(
                 IdleGapRecord(
                     gap_id=g.get("idle_id"),
@@ -160,8 +159,11 @@ def _run_with_tracelens(
                     end_us=float(g.get("end", 0.0)),
                     dur_us=dur,
                     label=label,
+                    sub_label=str(g.get("sub_label")) if g.get("sub_label") else None,
                     drain_type=str(g.get("drain_type") or "unknown"),
                     sync_call_name=sync_name,
+                    top_runtime=str(top_rt) if top_rt else None,
+                    submit_latency_us=float(g.get("submit_latency_us", 0.0) or 0.0),
                     covering_cpu_op=str(covering_op) if covering_op else None,
                     call_stack=shorten_call_stack(call_stack) if call_stack else None,
                 )
