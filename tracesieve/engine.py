@@ -44,6 +44,7 @@ def analyze_trace(
             capabilities=caps,
             requested_step=chosen_step,
             annotation=annotation,
+            pin_rank=(rank is not None),
         )
         if use_hta
         else None
@@ -56,13 +57,16 @@ def analyze_trace(
         if cand in rank_files:
             focus_rank = cand
 
-    focus_raw = raw_trace if focus_rank == primary_rank else None
+    if focus_rank == primary_rank:
+        focus_caps, focus_raw = caps, raw_trace
+    else:
+        focus_caps, focus_raw = probe_capabilities(rank_files, focus_rank)
 
     # 2. Micro analysis via TraceLens (Trace2Tree, IdleTimeAnalyser, Op+Shape agg, NCCL skew)
     tl_res = run_tracelens_analysis(
         rank_files=rank_files,
         primary_rank=focus_rank,
-        capabilities=caps,
+        capabilities=focus_caps,
         raw_trace=focus_raw,
     )
     tl_res.step_summary.step_id = chosen_step
@@ -71,7 +75,7 @@ def analyze_trace(
     ir = UnifiedTraceIR(
         source_paths=[rank_files[r] for r in sorted(rank_files.keys())],
         primary_rank=focus_rank,
-        capabilities=caps,
+        capabilities=focus_caps,
         step_summary=tl_res.step_summary,
         idle_gaps=tl_res.idle_gaps,
         op_aggregates=tl_res.op_aggregates,
@@ -130,10 +134,15 @@ def analyze_trace(
             ir.step_summary.exposed_comm_us = tb["non_compute_us"]
             ir.step_summary.true_idle_us = tb["idle_us"]
 
-        if hta_res.critical_path.succeeded:
+        if hta_res.critical_path.succeeded and hta_res.critical_path.rank == focus_rank:
             _align_critical_path(ir, hta_res.cp_correlations, hta_res.critical_path.cp_intervals, tl_res)
             if hta_res.cp_data_loading_us > ir.dataloader_cp_us:
                 ir.dataloader_cp_us = hta_res.cp_data_loading_us
+        elif hta_res.critical_path.succeeded and hta_res.critical_path.rank != focus_rank:
+            ir.warnings.append(
+                f"Skipped HTA critical-path alignment because HTA ran on rank {hta_res.critical_path.rank} "
+                f"while TraceLens focused on rank {focus_rank}."
+            )
 
     if tl_res.max_comm_skew_us > 0:
         ir.straggler_info.max_comm_skew_us = tl_res.max_comm_skew_us

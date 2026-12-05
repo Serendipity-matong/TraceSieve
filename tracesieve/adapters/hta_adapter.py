@@ -31,6 +31,7 @@ def run_hta_analysis(
     capabilities: TraceCapabilities,
     requested_step: Optional[int] = None,
     annotation: Optional[str] = None,
+    pin_rank: bool = False,
 ) -> HTAAdapterResult:
     """Run HTA macro-level analyses (critical path, straggler, comm-comp overlap).
 
@@ -92,9 +93,9 @@ def run_hta_analysis(
         except Exception as exc:
             result.warnings.append(f"HTA comm-comp overlap skipped: {exc}")
 
-    # 3. Critical Path Analysis on primary rank (or straggler rank)
+    # 3. Critical Path Analysis on primary rank (or straggler rank unless rank is explicitly pinned)
     target_rank = primary_rank
-    if result.straggler_info.potential_straggler_ranks:
+    if not pin_rank and result.straggler_info.potential_straggler_ranks:
         candidate = result.straggler_info.potential_straggler_ranks[0]
         if candidate in rank_files:
             target_rank = candidate
