@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -98,24 +99,22 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
         result.step_summary.memory_us = sum(e - s for s, e in mem_merged)
         result.step_summary.true_idle_us = max(0.0, total_us - busy_us)
 
-        # 2. Idle gap extraction & attribution
+        # 2. Idle gap extraction & attribution via O(E log E) sweep-line
+        raw_gaps: List[Tuple[int, float, float]] = []
         gap_id = 0
         if win_start < all_gpu_intervals[0][0] - 5.0:
-            s, e = win_start, all_gpu_intervals[0][0]
-            result.idle_gaps.append(
-                _classify_fallback_gap(gap_id, s, e, sync_events, cpu_ops, py_funcs)
-            )
+            raw_gaps.append((gap_id, win_start, all_gpu_intervals[0][0]))
             gap_id += 1
         for i in range(len(all_gpu_intervals) - 1):
             s = all_gpu_intervals[i][1]
             e = all_gpu_intervals[i + 1][0]
             if e - s >= 5.0:
-                result.idle_gaps.append(
-                    _classify_fallback_gap(gap_id, s, e, sync_events, cpu_ops, py_funcs)
-                )
+                raw_gaps.append((gap_id, s, e))
                 gap_id += 1
+        if raw_gaps:
+            result.idle_gaps.extend(_classify_fallback_gaps_sweep(raw_gaps, sync_events, cpu_ops, py_funcs))
 
-    # 3. Correlate GPU kernels back to CPU ops & Python call sites
+    # 3. Correlate GPU kernels back to CPU ops & Python call sites in O(E log E)
     gpu_by_corr: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     for ge in all_gpu_events:
         g_args = ge.get("args") or {}
@@ -123,17 +122,29 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
         if corr > 0:
             gpu_by_corr[corr].append(ge)
 
+    # Index runtime launches with linked GPU kernels by (pid, tid), sorted by ts for bisect
+    rt_by_thread: Dict[Tuple[Any, Any], Tuple[List[float], List[int]]] = {}
+    rt_raw_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, int]]] = defaultdict(list)
+    for corr, rt in runtime_by_corr.items():
+        if corr in gpu_by_corr:
+            rt_raw_by_thread[(rt.get("pid"), rt.get("tid"))].append((float(rt.get("ts", 0.0)), corr))
+    for tkey, items in rt_raw_by_thread.items():
+        items.sort(key=lambda x: x[0])
+        rt_by_thread[tkey] = ([x[0] for x in items], [x[1] for x in items])
+
+    # Pre-index enclosing Python call sites for all cpu_ops via per-thread sweep-line
+    op_call_sites = _resolve_enclosing_py_frames_sweep(cpu_ops, py_funcs)
+
     grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for op in cpu_ops:
+    for op_idx, op in enumerate(cpu_ops):
         op_ts = float(op.get("ts", 0.0))
         op_dur = float(op.get("dur", 0.0))
         op_end = op_ts + op_dur
-        op_tid = op.get("tid")
         op_name = str(op.get("name", "unknown"))
         args = op.get("args") or {}
         shape_str = format_shape(args.get("Input Dims"))
 
-        call_site = _find_enclosing_py_frame(py_funcs, op_tid, op_ts, op_end)
+        call_site = op_call_sites[op_idx]
 
         matched_gpu: List[Tuple[float, float, int, str]] = []
         ext_id = int(args.get("External id", -1) or -1)
@@ -141,11 +152,13 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
             for ge in gpu_by_corr[ext_id]:
                 matched_gpu.append((float(ge["ts"]), float(ge["dur"]), ext_id, str(ge.get("name", ""))))
         else:
-            for corr, rt in runtime_by_corr.items():
-                if rt.get("tid") != op_tid:
-                    continue
-                rts = float(rt.get("ts", 0.0))
-                if op_ts <= rts <= op_end and corr in gpu_by_corr:
+            t_entry = rt_by_thread.get((op.get("pid"), op.get("tid")))
+            if t_entry is not None:
+                rts_keys, rts_corrs = t_entry
+                lo = bisect_left(rts_keys, op_ts)
+                hi = bisect_right(rts_keys, op_end)
+                for idx in range(lo, hi):
+                    corr = rts_corrs[idx]
                     for ge in gpu_by_corr[corr]:
                         matched_gpu.append((float(ge["ts"]), float(ge["dur"]), corr, str(ge.get("name", ""))))
 
@@ -219,67 +232,21 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
         result.op_gpu_events[key] = g["gpu_events"]
 
 
-def _classify_fallback_gap(
-    gap_id: int,
-    start: float,
+def _pick_call_site_from_active(
+    active_py: List[Tuple[float, float, float, str, bool]],
     end: float,
-    sync_events: List[Dict[str, Any]],
-    cpu_ops: List[Dict[str, Any]],
-    py_funcs: List[Dict[str, Any]],
-) -> IdleGapRecord:
-    dur = end - start
-    for se in sync_events:
-        sts = float(se.get("ts", 0.0))
-        send = sts + float(se.get("dur", 0.0))
-        if sts <= end and send >= start - 50.0:
-            cs = _find_enclosing_py_frame(py_funcs, se.get("tid"), sts, send)
-            return IdleGapRecord(
-                gap_id=gap_id,
-                start_us=start,
-                end_us=end,
-                dur_us=dur,
-                label="RUNTIME_DOMINATED",
-                drain_type="sync_drain",
-                sync_call_name=str(se.get("name", "")),
-                covering_cpu_op=_find_enclosing_op(cpu_ops, se.get("tid"), sts, send),
-                call_stack=cs,
-            )
-
-    covering_py = _find_enclosing_py_frame(py_funcs, None, start, end)
-    covering_op = _find_enclosing_op(cpu_ops, None, start, end)
-    label = "CPU_OP_DOMINATED" if (covering_op or covering_py != "<top-level>") else "LAUNCH_DOMINATED"
-    return IdleGapRecord(
-        gap_id=gap_id,
-        start_us=start,
-        end_us=end,
-        dur_us=dur,
-        label=label,
-        drain_type="starved",
-        covering_cpu_op=covering_op or (covering_py if covering_py != "<top-level>" else None),
-        call_stack=covering_py if covering_py != "<top-level>" else None,
-    )
-
-
-def _find_enclosing_py_frame(
-    py_funcs: List[Dict[str, Any]], tid: Any, start: float, end: float
 ) -> str:
+    """Choose up to 2 innermost non-wrapper enclosing frames from an active sweep-line stack."""
     matches: List[Tuple[float, str]] = []
     fallback: Optional[Tuple[float, str]] = None
-    for pf in py_funcs:
-        if tid is not None and pf.get("tid") != tid:
+    for _pts, pend, pdur, clean_name, is_wrap in active_py:
+        if pend < end - 1.0:
             continue
-        pts = float(pf.get("ts", 0.0))
-        pdur = float(pf.get("dur", 0.0))
-        pend = pts + pdur
-        if pts <= start + 1.0 and pend >= end - 1.0:
-            clean_name = normalize_frame_name(str(pf.get("name", "")))
-            if not clean_name or clean_name.startswith("ProfilerStep"):
-                continue
-            if is_wrapper_frame(clean_name):
-                if fallback is None or pdur < fallback[0]:
-                    fallback = (pdur, clean_name)
-            else:
-                matches.append((pdur, clean_name))
+        if is_wrap:
+            if fallback is None or pdur < fallback[0]:
+                fallback = (pdur, clean_name)
+        else:
+            matches.append((pdur, clean_name))
     if not matches:
         return fallback[1] if fallback else "<top-level>"
     matches.sort(key=lambda x: x[0])
@@ -287,16 +254,216 @@ def _find_enclosing_py_frame(
     return " -> ".join(reversed(picked))
 
 
-def _find_enclosing_op(
-    cpu_ops: List[Dict[str, Any]], tid: Any, start: float, end: float
-) -> Optional[str]:
-    best: Optional[Tuple[float, str]] = None
-    for op in cpu_ops:
-        if tid is not None and op.get("tid") != tid:
+def _prepare_py_frames(
+    py_funcs: List[Dict[str, Any]],
+) -> List[Tuple[Any, Any, float, float, float, str, bool]]:
+    """Normalize Python/annotation frames once so sweep-lines avoid repeated regex work."""
+    prepared: List[Tuple[Any, Any, float, float, float, str, bool]] = []
+    for pf in py_funcs:
+        clean_name = normalize_frame_name(str(pf.get("name", "")))
+        if not clean_name or clean_name.startswith("ProfilerStep"):
             continue
+        pts = float(pf.get("ts", 0.0))
+        pdur = float(pf.get("dur", 0.0))
+        prepared.append((pf.get("pid"), pf.get("tid"), pts, pts + pdur, pdur, clean_name, is_wrapper_frame(clean_name)))
+    return prepared
+
+
+def _resolve_enclosing_py_frames_sweep(
+    targets: List[Dict[str, Any]],
+    py_funcs: List[Dict[str, Any]],
+) -> List[str]:
+    """Resolve enclosing Python call site for each target event in O((N + P) log(N + P))."""
+    results = ["<top-level>"] * len(targets)
+    if not targets or not py_funcs:
+        return results
+
+    py_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, bool]]] = defaultdict(list)
+    for pid, tid, pts, pend, pdur, clean_name, is_wrap in _prepare_py_frames(py_funcs):
+        py_by_thread[(pid, tid)].append((pts, pend, pdur, clean_name, is_wrap))
+
+    targets_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, int]]] = defaultdict(list)
+    for idx, ev in enumerate(targets):
+        ts = float(ev.get("ts", 0.0))
+        dur = float(ev.get("dur", 0.0))
+        targets_by_thread[(ev.get("pid"), ev.get("tid"))].append((ts, ts + dur, idx))
+
+    for tkey, t_list in targets_by_thread.items():
+        p_list = py_by_thread.get(tkey)
+        if not p_list:
+            continue
+        p_list.sort(key=lambda x: (x[0], -x[2]))
+        t_list.sort(key=lambda x: x[0])
+
+        active: List[Tuple[float, float, float, str, bool]] = []
+        pi = 0
+        np = len(p_list)
+        for ts, end, orig_idx in t_list:
+            while pi < np and p_list[pi][0] <= ts + 1.0:
+                if p_list[pi][1] >= ts - 1.0:
+                    active.append(p_list[pi])
+                pi += 1
+            if active:
+                active = [pf for pf in active if pf[1] >= ts - 1.0]
+            if active:
+                results[orig_idx] = _pick_call_site_from_active(active, end)
+
+    return results
+
+
+def _resolve_overlapping_cpu_ops_sweep(
+    targets: List[Dict[str, Any]],
+    cpu_ops: List[Dict[str, Any]],
+) -> List[Optional[str]]:
+    """Resolve innermost overlapping cpu_op for each target event on the same thread in O((N + C) log(N + C))."""
+    results: List[Optional[str]] = [None] * len(targets)
+    if not targets or not cpu_ops:
+        return results
+
+    ops_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str]]] = defaultdict(list)
+    for op in cpu_ops:
         ots = float(op.get("ts", 0.0))
         odur = float(op.get("dur", 0.0))
-        if ots <= end and (ots + odur) >= start:
-            if best is None or odur < best[0]:
-                best = (odur, str(op.get("name", "")))
-    return best[1] if best else None
+        ops_by_thread[(op.get("pid"), op.get("tid"))].append((ots, ots + odur, odur, str(op.get("name", ""))))
+
+    targets_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, int]]] = defaultdict(list)
+    for idx, ev in enumerate(targets):
+        ts = float(ev.get("ts", 0.0))
+        dur = float(ev.get("dur", 0.0))
+        targets_by_thread[(ev.get("pid"), ev.get("tid"))].append((ts, ts + dur, idx))
+
+    for tkey, t_list in targets_by_thread.items():
+        c_list = ops_by_thread.get(tkey)
+        if not c_list:
+            continue
+        c_list.sort(key=lambda x: x[0])
+        t_list.sort(key=lambda x: x[0])
+
+        active: List[Tuple[float, float, float, str]] = []
+        ci = 0
+        nc = len(c_list)
+        for ts, end, orig_idx in t_list:
+            while ci < nc and c_list[ci][0] <= end:
+                if c_list[ci][1] >= ts:
+                    active.append(c_list[ci])
+                ci += 1
+            if active:
+                active = [op for op in active if op[1] >= ts]
+            if active:
+                best = min(active, key=lambda x: x[2])
+                results[orig_idx] = best[3]
+
+    return results
+
+
+def _classify_fallback_gaps_sweep(
+    raw_gaps: List[Tuple[int, float, float]],
+    sync_events: List[Dict[str, Any]],
+    cpu_ops: List[Dict[str, Any]],
+    py_funcs: List[Dict[str, Any]],
+) -> List[IdleGapRecord]:
+    """Classify all sorted, non-overlapping GPU idle gaps in O(G + (S + C + P) log(S + C + P))."""
+    sync_py = _resolve_enclosing_py_frames_sweep(sync_events, py_funcs)
+    sync_op = _resolve_overlapping_cpu_ops_sweep(sync_events, cpu_ops)
+    sorted_sync = sorted(
+        (
+            (
+                float(se.get("ts", 0.0)),
+                float(se.get("ts", 0.0)) + float(se.get("dur", 0.0)),
+                str(se.get("name", "")),
+                sync_op[i],
+                sync_py[i],
+            )
+            for i, se in enumerate(sync_events)
+        ),
+        key=lambda x: x[0],
+    )
+
+    sorted_py = sorted(
+        (
+            (pts, pend, pdur, clean_name, is_wrap)
+            for _pid, _tid, pts, pend, pdur, clean_name, is_wrap in _prepare_py_frames(py_funcs)
+        ),
+        key=lambda x: (x[0], -x[2]),
+    )
+    sorted_ops = sorted(
+        (
+            (
+                float(op.get("ts", 0.0)),
+                float(op.get("ts", 0.0)) + float(op.get("dur", 0.0)),
+                float(op.get("dur", 0.0)),
+                str(op.get("name", "")),
+            )
+            for op in cpu_ops
+        ),
+        key=lambda x: x[0],
+    )
+
+    active_sync: List[Tuple[float, float, str, Optional[str], str]] = []
+    active_py: List[Tuple[float, float, float, str, bool]] = []
+    active_ops: List[Tuple[float, float, float, str]] = []
+    si = pi = ci = 0
+    ns, np, nc = len(sorted_sync), len(sorted_py), len(sorted_ops)
+
+    records: List[IdleGapRecord] = []
+    for gap_id, start, end in raw_gaps:
+        dur = end - start
+
+        # Advance & prune sync events overlapping [start - 50us, end]
+        while si < ns and sorted_sync[si][0] <= end:
+            if sorted_sync[si][1] >= start - 50.0:
+                active_sync.append(sorted_sync[si])
+            si += 1
+        if active_sync:
+            active_sync = [se for se in active_sync if se[1] >= start - 50.0]
+
+        # Advance & prune Python frames enclosing [start, end]
+        while pi < np and sorted_py[pi][0] <= start + 1.0:
+            if sorted_py[pi][1] >= start - 1.0:
+                active_py.append(sorted_py[pi])
+            pi += 1
+        if active_py:
+            active_py = [pf for pf in active_py if pf[1] >= start - 1.0]
+
+        # Advance & prune CPU ops overlapping [start, end]
+        while ci < nc and sorted_ops[ci][0] <= end:
+            if sorted_ops[ci][1] >= start:
+                active_ops.append(sorted_ops[ci])
+            ci += 1
+        if active_ops:
+            active_ops = [op for op in active_ops if op[1] >= start]
+
+        matched_sync = next((se for se in active_sync if se[0] <= end and se[1] >= start - 50.0), None)
+        if matched_sync is not None:
+            records.append(
+                IdleGapRecord(
+                    gap_id=gap_id,
+                    start_us=start,
+                    end_us=end,
+                    dur_us=dur,
+                    label="RUNTIME_DOMINATED",
+                    drain_type="sync_drain",
+                    sync_call_name=matched_sync[2],
+                    covering_cpu_op=matched_sync[3],
+                    call_stack=matched_sync[4],
+                )
+            )
+            continue
+
+        covering_py = _pick_call_site_from_active(active_py, end) if active_py else "<top-level>"
+        covering_op = min(active_ops, key=lambda x: x[2])[3] if active_ops else None
+        label = "CPU_OP_DOMINATED" if (covering_op or covering_py != "<top-level>") else "LAUNCH_DOMINATED"
+        records.append(
+            IdleGapRecord(
+                gap_id=gap_id,
+                start_us=start,
+                end_us=end,
+                dur_us=dur,
+                label=label,
+                drain_type="starved",
+                covering_cpu_op=covering_op or (covering_py if covering_py != "<top-level>" else None),
+                call_stack=covering_py if covering_py != "<top-level>" else None,
+            )
+        )
+
+    return records

@@ -509,3 +509,46 @@ def test_gpu_wait_detector_surfaces_queued_stream_wait_and_runtime_starvation() 
     assert len(lo_findings) == 1
     assert lo_findings[0].category == "LAUNCH_OVERHEAD"
     assert GpuWaitDetector().detect(ir_rt) == []
+
+
+def test_pure_json_fallback_scales_linearly_on_large_traces() -> None:
+    """Pure-JSON fallback must correlate ops, Python call stacks, and idle gaps in O(E log E)."""
+    import time
+
+    from tracesieve.adapters.fallback_adapter import run_pure_json_fallback
+    from tracesieve.adapters.tracelens_adapter import TraceLensAdapterResult
+
+    n = 8_000
+    events = [
+        # Long-lived outer Python frame spanning the entire trace (tests against worst-case interval scans)
+        {"ph": "X", "cat": "python_function", "name": "train.py(1): main_loop", "pid": 1, "tid": 10, "ts": 0.0, "dur": n * 100.0 + 1000.0},
+    ]
+    for i in range(n):
+        ts = 100.0 + i * 100.0
+        corr = i + 1
+        events.append({"ph": "X", "cat": "python_function", "name": "model.py(42): forward", "pid": 1, "tid": 10, "ts": ts, "dur": 40.0})
+        events.append({"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 10, "ts": ts + 2.0, "dur": 25.0})
+        events.append({"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 10, "ts": ts + 10.0, "dur": 5.0, "args": {"correlation": corr}})
+        events.append({"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm_kernel", "pid": 0, "tid": 7, "ts": ts + 20.0, "dur": 50.0, "args": {"correlation": corr, "stream": 7}})
+    # One explicit sync drain gap at the end
+    sync_ts = 100.0 + n * 100.0
+    events.append({"ph": "X", "cat": "python_function", "name": "train.py(88): log_step", "pid": 1, "tid": 10, "ts": sync_ts, "dur": 200.0})
+    events.append({"ph": "X", "cat": "cpu_op", "name": "aten::item", "pid": 1, "tid": 10, "ts": sync_ts + 5.0, "dur": 150.0})
+    events.append({"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 10, "ts": sync_ts + 10.0, "dur": 140.0})
+    events.append({"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm_kernel", "pid": 0, "tid": 7, "ts": sync_ts + 250.0, "dur": 50.0, "args": {"correlation": n + 1, "stream": 7}})
+
+    res = TraceLensAdapterResult()
+    t0 = time.perf_counter()
+    run_pure_json_fallback(events, res)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 3.0, f"Pure-JSON fallback too slow ({elapsed:.2f}s for {len(events)} events)"
+    assert len(res.op_aggregates) == 1
+    op = res.op_aggregates[0]
+    assert op.op_name == "aten::mm"
+    assert op.call_count == n
+    assert op.total_kernel_launches == n
+    assert "model.py(42): forward" in op.call_site
+    sync_gaps = [g for g in res.idle_gaps if g.sync_call_name == "cudaStreamSynchronize"]
+    assert len(sync_gaps) == 1
+    assert "train.py(88): log_step" in (sync_gaps[0].call_stack or "")
