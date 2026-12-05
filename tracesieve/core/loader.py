@@ -13,6 +13,15 @@ from ..schema import TraceCapabilities
 
 _STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
 _RANK_RE = re.compile(r"rank[_-]?(\d+)", re.IGNORECASE)
+_NON_TRACE_FILENAMES = frozenset(
+    {
+        "metadata.json",
+        "config.json",
+        "execution_details.json",
+        "manifest.json",
+        "summary.json",
+    }
+)
 
 
 def ensure_sibling_engines_on_path() -> Tuple[bool, bool]:
@@ -60,9 +69,11 @@ def discover_trace_files(path: str | Path) -> Dict[int, str]:
         if f.is_file()
         and (f.name.endswith(".json") or f.name.endswith(".json.gz"))
         and not f.name.startswith("overlaid_")
+        and f.name.lower() not in _NON_TRACE_FILENAMES
+        and _is_kineto_trace_file(f)
     )
     if not files:
-        raise FileNotFoundError(f"No .json or .json.gz trace files found in: {p}")
+        raise FileNotFoundError(f"No PyTorch Kineto trace (.json or .json.gz with traceEvents) found in: {p}")
 
     rank_map: Dict[int, str] = {}
     fallback_rank = 0
@@ -76,6 +87,25 @@ def discover_trace_files(path: str | Path) -> Dict[int, str]:
             rank = fallback_rank
         rank_map[rank] = str(f)
     return dict(sorted(rank_map.items()))
+
+
+def _is_kineto_trace_file(filepath: Path) -> bool:
+    """Fast streaming check that a .json/.json.gz file contains a Kineto `traceEvents` key."""
+    needle = b'"traceEvents"'
+    overlap = len(needle)
+    opener = gzip.open if filepath.name.endswith(".gz") else open
+    try:
+        with opener(filepath, "rb") as f:
+            prev = b""
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    return False
+                if needle in prev + chunk:
+                    return True
+                prev = chunk[-overlap:]
+    except Exception:
+        return False
 
 
 def _infer_rank_from_filename(filename: str, default: Optional[int] = None) -> Optional[int]:

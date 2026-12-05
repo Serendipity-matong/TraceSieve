@@ -617,3 +617,23 @@ def test_multi_rank_pin_rank_and_straggler_capability_reprobe(tmp_path: Path, mo
     monkeypatch.setattr(engine_mod, "run_hta_analysis", fake_hta_mismatch)
     rep_guard = engine_mod.analyze_trace(tmp_path, rank=0, use_hta=True)
     assert any("Skipped HTA critical-path alignment" in w for w in rep_guard.ir.warnings)
+
+
+def test_discover_trace_files_ignores_non_trace_sidecar_json(tmp_path: Path) -> None:
+    """Directory discovery must ignore sidecar JSON files (metadata/config/custom non-trace JSON)."""
+    import gzip
+
+    from tracesieve.core.loader import discover_trace_files
+
+    (tmp_path / "metadata.json").write_text(json.dumps({"steps": [0, 1]}), encoding="utf-8")
+    (tmp_path / "execution_details.json").write_text(json.dumps({"graph_count": 4}), encoding="utf-8")
+    (tmp_path / "custom_metrics.json").write_text(json.dumps({"throughput": 1234.5}), encoding="utf-8")
+    (tmp_path / "broken.json.gz").write_bytes(b"not valid gzip")
+    (tmp_path / "rank_0.json").write_text(json.dumps({"traceEvents": []}), encoding="utf-8")
+    with gzip.open(tmp_path / "rank_1.json.gz", "wt", encoding="utf-8") as f:
+        json.dump({"schemaVersion": 1, "traceEvents": []}, f)
+
+    found = discover_trace_files(tmp_path)
+    assert sorted(found.keys()) == [0, 1]
+    assert Path(found[0]).name == "rank_0.json"
+    assert Path(found[1]).name == "rank_1.json.gz"
