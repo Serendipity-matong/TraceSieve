@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..core.frames import dedup_frames, is_wrapper_frame, normalize_frame_name
 from ..core.intervals import merge_intervals
+from ..extractors.comm import is_comm_kernel_name
 from ..extractors.common import classify_compute_kernel_path, format_shape, infer_bound_type
 from ..schema import IdleGapRecord, KernelMatchStat, OpAggregateRecord
 
 if TYPE_CHECKING:
     from .tracelens_adapter import TraceLensAdapterResult
 
-SYNC_CALL_NAMES = frozenset(
+_EXPLICIT_SYNC_NAMES = frozenset(
     {
         "cudaDeviceSynchronize",
         "cudaStreamSynchronize",
@@ -24,11 +25,24 @@ SYNC_CALL_NAMES = frozenset(
         "hipEventSynchronize",
         "cudaFree",
         "hipFree",
+        "cudaFreeHost",
+        "hipFreeHost",
+        "hipHostFree",
         "cudaMemcpyDtoH",
         "cudaMemcpy",
         "hipMemcpyDtoH",
+        "hipMemcpy",
     }
 )
+_TIMING_GATED_MEMCPY_NAMES = frozenset(
+    {
+        "cudaMemcpyAsync",
+        "hipMemcpyAsync",
+        "hipMemcpyWithStream",
+        "cudaMemcpyWithStream",
+    }
+)
+SYNC_CALL_NAMES = _EXPLICIT_SYNC_NAMES | _TIMING_GATED_MEMCPY_NAMES
 
 
 def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapterResult") -> None:
@@ -56,13 +70,13 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
 
         if cat in ("kernel", "gpu_memcpy", "gpu_memset"):
             all_gpu_events.append(ev)
-            if "nccl" in name.lower():
+            if cat == "kernel" and is_comm_kernel_name(name):
                 gpu_comm_intervals.append((ts, ts + dur))
             elif cat in ("gpu_memcpy", "gpu_memset"):
                 gpu_mem_intervals.append((ts, ts + dur))
             else:
                 gpu_comp_intervals.append((ts, ts + dur))
-        elif cat in ("cuda_runtime", "cuda_driver"):
+        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
             if corr > 0:
                 runtime_by_corr[corr] = ev
             if name in SYNC_CALL_NAMES:
@@ -111,6 +125,9 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
             if e - s >= 5.0:
                 raw_gaps.append((gap_id, s, e))
                 gap_id += 1
+        if win_end > all_gpu_intervals[-1][1] + 5.0:
+            raw_gaps.append((gap_id, all_gpu_intervals[-1][1], win_end))
+            gap_id += 1
         if raw_gaps:
             result.idle_gaps.extend(_classify_fallback_gaps_sweep(raw_gaps, sync_events, cpu_ops, py_funcs))
 
@@ -433,7 +450,18 @@ def _classify_fallback_gaps_sweep(
         if active_ops:
             active_ops = [op for op in active_ops if op[1] >= start]
 
-        matched_sync = next((se for se in active_sync if se[0] <= end and se[1] >= start - 50.0), None)
+        matched_sync = None
+        for se in active_sync:
+            if not (se[0] <= end and se[1] >= start - 50.0):
+                continue
+            if se[2] in _TIMING_GATED_MEMCPY_NAMES:
+                # Async memcpy variants only block host/GPU when pageable D2H/H2D stalls meaningfully
+                se_dur = se[1] - se[0]
+                ov = max(0.0, min(se[1], end) - max(se[0], start))
+                if se_dur < 50.0 or ov < 0.30 * dur:
+                    continue
+            matched_sync = se
+            break
         if matched_sync is not None:
             records.append(
                 IdleGapRecord(

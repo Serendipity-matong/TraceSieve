@@ -76,7 +76,7 @@ def infer_main_pid(events: List[Dict[str, Any]]) -> Optional[str]:
             explicit_votes[pid] += 10
         elif name.startswith("ProfilerStep"):
             explicit_votes[pid] += 5
-        elif cat in ("cuda_runtime", "cuda_driver"):
+        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
             runtime_votes[pid] += 1
     if explicit_votes:
         return max(explicit_votes.items(), key=lambda x: x[1])[0]

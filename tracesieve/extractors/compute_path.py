@@ -131,7 +131,7 @@ def extract_compute_path_profile(
         if resolved_main is not None and pid and pid != resolved_main:
             continue
 
-        if cat in ("cuda_runtime", "cuda_driver"):
+        if cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
             corr = int(args.get("correlation", args.get("External id", -1)) or -1)
             if corr > 0:
                 launches_by_tid[(pid, tid)].append((ts, corr))

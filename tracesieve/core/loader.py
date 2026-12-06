@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..extractors.comm import is_comm_kernel_name
 from ..schema import TraceCapabilities
 
 _STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
@@ -162,7 +163,7 @@ def probe_capabilities(
 
         if cat in ("kernel", "gpu_memcpy", "gpu_memset"):
             has_gpu = True
-            if "nccl" in name.lower():
+            if cat == "kernel" and is_comm_kernel_name(name):
                 has_nccl = True
         elif cat == "python_function":
             has_py = True
@@ -173,7 +174,7 @@ def probe_capabilities(
                     steps.add(int(m.group(1)))
             if not has_shapes and "Input Dims" in args and args["Input Dims"]:
                 has_shapes = True
-        elif cat in ("cuda_runtime", "cuda_driver"):
+        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
             if "Synchronize" in name:
                 has_sync = True
 

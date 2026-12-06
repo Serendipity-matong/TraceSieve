@@ -637,3 +637,45 @@ def test_discover_trace_files_ignores_non_trace_sidecar_json(tmp_path: Path) -> 
     assert sorted(found.keys()) == [0, 1]
     assert Path(found[0]).name == "rank_0.json"
     assert Path(found[1]).name == "rank_1.json.gz"
+
+
+def test_rocm_hip_rccl_and_trailing_idle_in_fallback_and_loader(tmp_path: Path) -> None:
+    """ROCm HIP runtime / RCCL comm kernels and trailing idle gaps must work in loader and fallback."""
+    from tracesieve.adapters.fallback_adapter import run_pure_json_fallback
+    from tracesieve.adapters.tracelens_adapter import TraceLensAdapterResult
+    from tracesieve.core.loader import probe_capabilities
+
+    events = [
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 10, "tid": 10, "ts": 1000.0, "dur": 100.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 10, "tid": 10, "ts": 1020.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "Cijk_gemm_bf16", "pid": 0, "tid": 3, "ts": 1040.0, "dur": 1000.0, "args": {"correlation": 1, "stream": 3}},
+        # Blocking hipMemcpyWithStream causing a 600us GPU idle gap
+        {"ph": "X", "cat": "cpu_op", "name": "aten::copy_", "pid": 10, "tid": 10, "ts": 2040.0, "dur": 600.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipMemcpyWithStream", "pid": 10, "tid": 10, "ts": 2045.0, "dur": 590.0},
+        # RCCL collective kernel
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 10, "tid": 10, "ts": 2640.0, "dur": 10.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "kernel", "name": "rcclKernel_AllReduce_Sum_bf16", "pid": 0, "tid": 4, "ts": 2640.0, "dur": 800.0, "args": {"correlation": 2, "stream": 4}},
+        # Non-blocking tiny 5us cudaMemcpyAsync during a 200us gap must NOT be blamed as sync_drain
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaMemcpyAsync", "pid": 10, "tid": 10, "ts": 3450.0, "dur": 5.0},
+        {"ph": "X", "cat": "kernel", "name": "Cijk_gemm_bf16", "pid": 0, "tid": 3, "ts": 3640.0, "dur": 500.0, "args": {"correlation": 3, "stream": 3}},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipStreamSynchronize", "pid": 10, "tid": 10, "ts": 4140.0, "dur": 20.0},
+    ]
+    tf = tmp_path / "rocm_trace.json"
+    tf.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    caps, _ = probe_capabilities({0: str(tf)}, 0)
+    assert caps.has_nccl_events is True
+    assert caps.has_cuda_sync_events is True
+
+    res = TraceLensAdapterResult()
+    # Trailing DataLoader wait extending beyond the last GPU kernel (4140 -> 5200)
+    res.dataloader_intervals = [(4200.0, 5200.0)]
+    run_pure_json_fallback(events, res)
+
+    assert abs(res.step_summary.exposed_comm_us - 800.0) < 1e-3
+    assert any(o.op_name == "aten::mm" and o.total_kernel_launches == 1 for o in res.op_aggregates)
+    sync_names = [g.sync_call_name for g in res.idle_gaps if g.sync_call_name]
+    assert "hipMemcpyWithStream" in sync_names
+    assert "cudaMemcpyAsync" not in sync_names
+    # Trailing gap [4140, 5200] must be captured
+    assert any(g.start_us >= 4139.0 and g.end_us >= 5199.0 for g in res.idle_gaps)

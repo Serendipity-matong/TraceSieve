@@ -112,7 +112,7 @@ def extract_checkpoint_profile(
                 write_spans.append((ts, end))
             elif cat == "cpu_op" and name.lower() in ("aten::_to_copy", "aten::to", "aten::copy_"):
                 cpu_d2h_spans.append((ts, end))
-        elif cat in ("cuda_runtime", "cuda_driver") and "memcpy" in name.lower():
+        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime") and "memcpy" in name.lower():
             cpu_d2h_spans.append((ts, end))
 
     if not candidates:
