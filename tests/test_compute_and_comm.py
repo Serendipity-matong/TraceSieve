@@ -329,6 +329,33 @@ def test_roofline_op_skips_cuda_graph_launch_wrappers() -> None:
                 bound_type="unknown",
             ),
             OpAggregateRecord(
+                op_name="cuLaunchKernelEx",
+                call_site="<top-level>",
+                call_count=1900,
+                total_gpu_us=180_000.0,
+                mean_gpu_us=94.7,
+                total_kernel_launches=1900,
+                bound_type="unknown",
+            ),
+            OpAggregateRecord(
+                op_name="hipExtModuleLaunchKernel",
+                call_site="<top-level>",
+                call_count=400,
+                total_gpu_us=120_000.0,
+                mean_gpu_us=300.0,
+                total_kernel_launches=400,
+                bound_type="unknown",
+            ),
+            OpAggregateRecord(
+                op_name="humming::launch_kernel",
+                call_site="<top-level>",
+                call_count=100,
+                total_gpu_us=50_000.0,
+                mean_gpu_us=500.0,
+                total_kernel_launches=100,
+                bound_type="compute",
+            ),
+            OpAggregateRecord(
                 op_name="aten::_softmax",
                 call_site="model.py(42): forward",
                 call_count=20,
@@ -340,8 +367,7 @@ def test_roofline_op_skips_cuda_graph_launch_wrappers() -> None:
         ],
     )
     findings = RooflineOpDetector().detect(ir)
-    assert len(findings) == 1
-    assert findings[0].evidence["op_name"] == "aten::_softmax"
+    assert [f.evidence["op_name"] for f in findings] == ["aten::_softmax", "humming::launch_kernel"]
 
 
 def test_single_rank_exposed_comm_reports_collective_kernel_breakdown(tmp_path: Path) -> None:

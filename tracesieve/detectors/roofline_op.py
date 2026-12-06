@@ -8,19 +8,30 @@ from ..schema import Finding, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
 
-_GRAPH_REPLAY_LAUNCHERS = (
+_RUNTIME_LAUNCH_WRAPPERS = (
     "cudagraphlaunch",
     "hipgraphlaunch",
     "cugraphlaunch",
     "cuda_graph_launch",
     "hip_graph_launch",
+    "culaunchkernel",
+    "culaunchcooperativekernel",
+    "cudalaunchkernel",
+    "cudalaunchcooperativekernel",
+    "hiplaunchkernel",
+    "hipextlaunchkernel",
+    "hipmodulelaunchkernel",
+    "hipextmodulelaunchkernel",
+    "hiplaunchcooperativekernel",
 )
 
 
-def _is_graph_replay_launcher(op_name: str) -> bool:
-    """Return True for CUDA/HIP graph replay wrappers that encompass an entire captured graph."""
+def _is_runtime_launch_wrapper(op_name: str) -> bool:
+    """Return True for CUDA/HIP runtime kernel or graph launch APIs (not model operators)."""
+    if "::" in op_name:
+        return False
     low = op_name.lower()
-    return any(tok in low for tok in _GRAPH_REPLAY_LAUNCHERS)
+    return any(tok in low for tok in _RUNTIME_LAUNCH_WRAPPERS)
 
 
 class RooflineOpDetector(BaseDetector):
@@ -50,8 +61,8 @@ class RooflineOpDetector(BaseDetector):
         }
         scored = []
         for op in ir.op_aggregates:
-            # Skip CUDA/HIP graph replay launchers (they wrap entire captured graphs, not single ops)
-            if _is_graph_replay_launcher(op.op_name):
+            # Skip CUDA/HIP runtime launch wrappers (graph replays or raw launch APIs, not model ops)
+            if _is_runtime_launch_wrapper(op.op_name):
                 continue
             # Avoid duplicating ops already merged into SCALAR_COMPUTE_PATH
             if op.op_name in claimed_ops or any(k.kernel_name in claimed_kernels for k in op.kernel_breakdown):
