@@ -91,8 +91,6 @@ def classify_compute_kernel_path(kname: str) -> str:
     if any(m in low for m in _TENSOR_CORE_KERNEL_MARKERS) and "simt" not in low:
         return "tensor_core"
     if any(m in low for m in _SCALAR_SIMT_KERNEL_MARKERS):
-        if any(tc in low for tc in ("tf32", "tensorop", "hmma", "wmma", "xmma", "s1688", "s16816")):
-            return "tensor_core"
         return "scalar_simt"
     return "other"
 

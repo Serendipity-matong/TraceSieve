@@ -448,8 +448,6 @@ def _classify_fallback_gaps_sweep(
 
         matched_sync = None
         for se in active_sync:
-            if not (se[0] <= end and se[1] >= start - 50.0):
-                continue
             if se[2] in _TIMING_GATED_MEMCPY_NAMES:
                 # Async memcpy variants only block host/GPU when pageable D2H/H2D stalls meaningfully
                 se_dur = se[1] - se[0]

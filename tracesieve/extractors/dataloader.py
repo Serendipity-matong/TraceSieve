@@ -12,11 +12,9 @@ from ..core.intervals import keep_outermost_intervals, merge_intervals
 from ..schema import DataLoaderProfile, WorkerBatchRecord
 from .common import DL_TIMING_CATS, infer_main_pid, is_main_dataloader_wait_name
 
+_WORKER_EVENT_CATS = DL_TIMING_CATS | frozenset({"cpu_op", "python_function"})
 _BATCH_ID_RE = re.compile(r"batch[\s/_#-]*(\d+)", re.IGNORECASE)
 _IO_READ_KEYWORDS = (
-    "bufferedreader.read",
-    "fileio.read",
-    "bufferedreader.readline",
     "io.read",
     "readinto",
     "pread",
@@ -88,11 +86,9 @@ def _is_collate_name(name: str) -> bool:
 
 def _is_io_read_op(name: str) -> bool:
     low = name.lower()
-    if any(k in low for k in _IO_READ_KEYWORDS):
-        return True
-    if ("bufferedreader" in low or "fileio" in low) and "read" in low:
-        return True
-    return False
+    return any(k in low for k in _IO_READ_KEYWORDS) or (
+        ("bufferedreader" in low or "fileio" in low) and "read" in low
+    )
 
 
 def _is_worker_boilerplate(name: str) -> bool:
@@ -251,6 +247,9 @@ def extract_dataloader_profile(
         pid = str(ev.get("pid", ""))
         tid = str(ev.get("tid", ""))
 
+        if cat not in _WORKER_EVENT_CATS:
+            continue
+
         if cat in DL_TIMING_CATS and is_main_dataloader_wait_name(name):
             low = name.lower()
             is_explicit_main = "main dataloader wait" in low or "main_dataloader_wait" in low
@@ -267,7 +266,7 @@ def extract_dataloader_profile(
                 main_fallback_next.append((ts, end))
                 continue
 
-        if cat in (DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_worker_fetch_name(name):
+        if _is_worker_fetch_name(name):
             worker_pids_set.add(pid)
             batch_id = _parse_batch_id(name)
             if batch_id is not None:
@@ -279,23 +278,22 @@ def extract_dataloader_profile(
                 worker_fetches_unbatched.append((pid, tid, ts, end))
             continue
 
-        if cat in (DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_get_data_info_name(name):
-            if resolved_main is None or pid != resolved_main:
+        is_worker_pid = resolved_main is None or pid != resolved_main
+        if _is_get_data_info_name(name):
+            if is_worker_pid:
                 worker_pids_set.add(pid)
             worker_get_data_info[pid].append((ts, end, tid))
             per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
             continue
 
-        if cat in (DL_TIMING_CATS | {"cpu_op", "python_function"}) and _is_collate_name(name):
-            if resolved_main is None or pid != resolved_main:
+        if _is_collate_name(name):
+            if is_worker_pid:
                 worker_pids_set.add(pid)
             worker_collate[pid].append((ts, end))
             per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
             continue
 
-        if cat in (DL_TIMING_CATS | {"cpu_op", "python_function"}) and (
-            resolved_main is None or pid != resolved_main
-        ):
+        if is_worker_pid:
             clean = normalize_frame_name(name)
             if clean:
                 per_pid_inner_events[pid].append((tid, ts, end, clean))
@@ -310,9 +308,7 @@ def extract_dataloader_profile(
                 ):
                     main_spans.append((s, e))
         merged_main = merge_intervals(main_spans)
-        profile.main_wait_count = len(main_explicit_by_batch) + max(
-            0, len(main_spans) - len(main_explicit_by_batch)
-        )
+        profile.main_wait_count = len(main_spans)
         profile.main_wait_batch_ids = sorted(main_explicit_by_batch.keys())
     else:
         outer_next = keep_outermost_intervals(main_fallback_next)

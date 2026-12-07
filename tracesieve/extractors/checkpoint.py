@@ -35,8 +35,6 @@ _CKPT_SAVE_KEYWORDS = (
     "dist_cp.save",
 )
 _IO_WRITE_KEYWORDS = (
-    "bufferedwriter.write",
-    "fileio.write",
     "write_record",
     "zipfile",
     "pickle",
@@ -51,20 +49,14 @@ def _is_checkpoint_save_name(name: str) -> bool:
     low = name.lower()
     if any(ex in low for ex in _ACTIVATION_CKPT_EXCLUSIONS):
         return False
-    if any(k in low for k in _CKPT_SAVE_KEYWORDS):
-        return True
-    if _TORCH_SERIALIZE_SAVE_RE.search(name):
-        return True
-    return False
+    return any(k in low for k in _CKPT_SAVE_KEYWORDS) or bool(_TORCH_SERIALIZE_SAVE_RE.search(name))
 
 
 def _is_io_write_op(name: str) -> bool:
     low = name.lower()
-    if any(k in low for k in _IO_WRITE_KEYWORDS):
-        return True
-    if ("bufferedwriter" in low or "fileio" in low) and "write" in low:
-        return True
-    return False
+    return any(k in low for k in _IO_WRITE_KEYWORDS) or (
+        ("bufferedwriter" in low or "fileio" in low) and "write" in low
+    )
 
 
 def extract_checkpoint_profile(
