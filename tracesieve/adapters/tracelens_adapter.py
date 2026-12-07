@@ -10,7 +10,7 @@ from ..core.frames import is_wrapper_frame, normalize_frame_name, shorten_call_s
 from ..core.intervals import merge_intervals
 from ..core.loader import ensure_sibling_engines_on_path, load_raw_trace
 from ..extractors import run_extractors
-from ..extractors.common import classify_compute_kernel_path, format_shape, infer_bound_type
+from ..extractors.common import format_shape, infer_bound_type
 from ..schema import (
     CheckpointProfile,
     ComputePathProfile,
@@ -21,7 +21,7 @@ from ..schema import (
     StepSummary,
     TraceCapabilities,
 )
-from .fallback_adapter import SYNC_CALL_NAMES, run_pure_json_fallback
+from .fallback_adapter import SYNC_CALL_NAMES, finalize_op_aggregates, run_pure_json_fallback
 
 TRACELENS_ENABLED = True
 
@@ -256,37 +256,7 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
                 if len(g["sample_kernels"]) < 3:
                     g["sample_kernels"].add(gname[:80])
 
-    for key, g in grouped.items():
-        count = g["call_count"]
-        mean_gpu = g["total_gpu_us"] / count if count > 0 else 0.0
-        shapes_sorted = sorted(g["shapes"])
-        k_breakdown = [
-            KernelMatchStat(
-                kernel_name=kn,
-                count=cnt,
-                total_us=tot,
-                avg_us=(tot / cnt) if cnt > 0 else 0.0,
-                exec_path=classify_compute_kernel_path(kn),
-            )
-            for kn, (cnt, tot) in sorted(g["kernel_stats"].items(), key=lambda x: -x[1][1])[:12]
-        ]
-        result.op_aggregates.append(
-            OpAggregateRecord(
-                op_name=g["op_name"],
-                call_site=g["call_site"],
-                call_count=count,
-                unique_shape_count=len(shapes_sorted),
-                sample_shapes=shapes_sorted[:6],
-                total_cpu_us=g["total_cpu_us"],
-                total_gpu_us=g["total_gpu_us"],
-                mean_gpu_us=mean_gpu,
-                total_kernel_launches=g["total_kernel_launches"],
-                bound_type=g["bound_type"],
-                sample_kernels=sorted(g["sample_kernels"]),
-                kernel_breakdown=k_breakdown,
-            )
-        )
-        result.op_gpu_events[key] = g["gpu_events"]
+    finalize_op_aggregates(grouped, result)
 
 
 def _extract_call_site_from_tree(tree, evt: Dict[str, Any]) -> str:

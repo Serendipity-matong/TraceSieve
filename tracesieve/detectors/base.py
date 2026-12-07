@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import List
+from typing import AbstractSet, List, Tuple
 
-from ..schema import Finding, Severity, UnifiedTraceIR
+from ..core.intervals import overlaps_any_span
+from ..schema import ComputeFamilyProfile, Finding, IdleGapRecord, Severity, UnifiedTraceIR
 
 
 class BaseDetector(ABC):
@@ -27,3 +28,41 @@ def classify_severity(gain_ms: float, total_ms: float) -> Severity:
     if ratio >= 0.05 or gain_ms >= 5.0:
         return Severity.P1
     return Severity.P2
+
+
+def is_scalar_family_significant(fam: ComputeFamilyProfile, window_us: float) -> bool:
+    """Return True when a compute family's scalar/SIMT time meets SCALAR_COMPUTE_PATH thresholds."""
+    if fam.total_scalar_simt_kernel_count <= 0:
+        return False
+    fam_window = max(window_us, fam.total_family_gpu_us, fam.total_scalar_simt_us)
+    share = (fam.total_scalar_simt_us / fam_window) if fam_window > 0 else 0.0
+    return (share >= 0.05 and fam.total_scalar_simt_us >= 5_000.0) or fam.total_scalar_simt_us >= 50_000.0
+
+
+def filter_non_sync_idle_gaps(
+    ir: UnifiedTraceIR,
+    labels: AbstractSet[str],
+) -> Tuple[List[IdleGapRecord], float, float, float, bool]:
+    """Filter non-sync, non-DataLoader, non-checkpoint idle gaps matching `labels`.
+
+    Returns `(gaps, total_gap_us, cp_gap_us, effective_us, cp_backed)`.
+    """
+    ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
+    matched: List[IdleGapRecord] = []
+    for g in ir.idle_gaps:
+        if g.drain_type == "sync_drain" or g.sync_call_name is not None:
+            continue
+        if g.label not in labels:
+            continue
+        if "dataloader" in (g.covering_cpu_op or "").lower() or "dataloader" in (g.call_stack or "").lower():
+            continue
+        if overlaps_any_span(g.start_us, g.end_us, ckpt_spans):
+            continue
+        matched.append(g)
+
+    total_gap_us = sum(g.dur_us for g in matched)
+    cp_gap_us = sum(g.dur_us for g in matched if g.on_critical_path)
+    cp_backed = ir.critical_path.succeeded and cp_gap_us > 0
+    # Guard against partial-window CP graphs undercounting global gaps
+    eff_us = cp_gap_us if (cp_backed and cp_gap_us >= 0.25 * total_gap_us) else total_gap_us
+    return matched, total_gap_us, cp_gap_us, eff_us, cp_backed

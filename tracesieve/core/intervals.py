@@ -63,9 +63,4 @@ def overlaps_any_span(
     dur = end_us - start_us
     if dur <= 0 or not spans:
         return False
-    ov = 0.0
-    for s, e in spans:
-        if e <= start_us or s >= end_us:
-            continue
-        ov += min(end_us, e) - max(start_us, s)
-    return ov >= min_ratio * dur
+    return interval_overlap_us(start_us, end_us, merge_intervals(spans)) >= min_ratio * dur

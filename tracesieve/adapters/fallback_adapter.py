@@ -213,6 +213,14 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
                 if len(g["sample_kernels"]) < 3:
                     g["sample_kernels"].add(gname[:80])
 
+    finalize_op_aggregates(grouped, result)
+
+
+def finalize_op_aggregates(
+    grouped: Dict[Tuple[str, str], Dict[str, Any]],
+    result: "TraceLensAdapterResult",
+) -> None:
+    """Convert grouped `(op_name, call_site)` accumulator dicts into `OpAggregateRecord` entries."""
     for key, g in grouped.items():
         count = g["call_count"]
         shapes_sorted = sorted(g["shapes"])

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import List
 
 from ..schema import Finding, UnifiedTraceIR
-from .base import BaseDetector, classify_severity
+from .base import BaseDetector, classify_severity, is_scalar_family_significant
 
 
 _RUNTIME_LAUNCH_WRAPPERS = (
@@ -43,18 +43,13 @@ class RooflineOpDetector(BaseDetector):
             return []
 
         cp_active = ir.critical_path.succeeded
-        claimed_ops = {
-            op_name
-            for fam in ir.compute_path_profile.families
-            if fam.total_scalar_simt_kernel_count > 0
-            and (fam.total_scalar_simt_us >= 50_000.0 or (total_us > 0 and fam.total_scalar_simt_us / total_us >= 0.05 and fam.total_scalar_simt_us >= 5_000.0))
-            for op_name in fam.op_names
-        }
+        claimed_families = [
+            fam for fam in ir.compute_path_profile.families if is_scalar_family_significant(fam, total_us)
+        ]
+        claimed_ops = {op_name for fam in claimed_families for op_name in fam.op_names}
         claimed_kernels = {
             k.kernel_name
-            for fam in ir.compute_path_profile.families
-            if fam.total_scalar_simt_kernel_count > 0
-            and (fam.total_scalar_simt_us >= 50_000.0 or (total_us > 0 and fam.total_scalar_simt_us / total_us >= 0.05 and fam.total_scalar_simt_us >= 5_000.0))
+            for fam in claimed_families
             for dp in (fam.forward, fam.backward, fam.unknown)
             if dp is not None
             for k in dp.scalar_simt_kernels

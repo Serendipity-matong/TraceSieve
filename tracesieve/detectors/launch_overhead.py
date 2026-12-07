@@ -12,9 +12,8 @@ import statistics
 from collections import defaultdict
 from typing import Dict, List
 
-from ..core.intervals import overlaps_any_span
-from ..schema import Finding, IdleGapRecord, UnifiedTraceIR
-from .base import BaseDetector, classify_severity
+from ..schema import Finding, UnifiedTraceIR
+from .base import BaseDetector, classify_severity, filter_non_sync_idle_gaps
 
 _STARVATION_LABELS = frozenset(
     {"CPU_OP_DOMINATED", "LAUNCH_DOMINATED", "RUNTIME_DOMINATED", "UNTRACED_DOMINATED"}
@@ -37,33 +36,16 @@ class LaunchOverheadDetector(BaseDetector):
         if total_us <= 0 or not ir.idle_gaps:
             return []
 
-        ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
-        starved_gaps: List[IdleGapRecord] = []
-        for g in ir.idle_gaps:
-            if g.drain_type == "sync_drain" or g.sync_call_name is not None:
-                continue
-            if g.label not in _STARVATION_LABELS:
-                continue
-            cov = (g.covering_cpu_op or "").lower()
-            stk = (g.call_stack or "").lower()
-            if "dataloader" in cov or "dataloader" in stk:
-                continue
-            if ckpt_spans and overlaps_any_span(g.start_us, g.end_us, ckpt_spans):
-                continue
-            starved_gaps.append(g)
-
+        starved_gaps, starved_us, cp_starved_us, eff_us, cp_backed = filter_non_sync_idle_gaps(
+            ir, _STARVATION_LABELS
+        )
         if not starved_gaps:
             return []
 
-        starved_us = sum(g.dur_us for g in starved_gaps)
         share = starved_us / total_us
         if share < self.min_idle_share or starved_us < self.min_idle_us:
             return []
 
-        cp_starved_us = sum(g.dur_us for g in starved_gaps if g.on_critical_path)
-        cp_backed = ir.critical_path.succeeded and cp_starved_us > 0
-        # Guard against partial-window CP graphs undercounting global starvation
-        eff_us = cp_starved_us if (cp_backed and cp_starved_us >= 0.25 * starved_us) else starved_us
         est_gain_ms = (0.60 * eff_us) / 1000.0
 
         by_label_us: Dict[str, float] = defaultdict(float)

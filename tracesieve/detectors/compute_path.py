@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from ..schema import ComputeDirectionProfile, ComputeFamilyProfile, Finding, Severity, UnifiedTraceIR
-from .base import BaseDetector, classify_severity
+from .base import BaseDetector, classify_severity, is_scalar_family_significant
 
 
 def _fmt_dur(us: float) -> str:
@@ -88,11 +88,10 @@ class ScalarComputePathDetector(BaseDetector):
         eligible.sort(key=lambda f: f.total_scalar_simt_us, reverse=True)
 
         for idx, fam in enumerate(eligible[:3], start=1):
+            if not is_scalar_family_significant(fam, window_us):
+                continue
             fam_window = max(window_us, fam.total_family_gpu_us)
             share = (fam.total_scalar_simt_us / fam_window) if fam_window > 0 else 0.0
-            # Require meaningful impact (>= 5% of window and >= 5ms, or >= 50ms absolute)
-            if not ((share >= 0.05 and fam.total_scalar_simt_us >= 5_000.0) or fam.total_scalar_simt_us >= 50_000.0):
-                continue
 
             fwd = fam.forward
             bwd = fam.backward
