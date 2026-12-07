@@ -195,7 +195,6 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
                 "bound_type": infer_bound_type(op_name, ""),
                 "sample_kernels": set(),
                 "kernel_stats": defaultdict(lambda: [0, 0.0]),
-                "corrs": set(),
                 "gpu_events": [],
             }
         g = grouped[key]
@@ -206,8 +205,6 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
         for gts, gdur, corr, gname in matched_gpu:
             g["total_gpu_us"] += gdur
             g["total_kernel_launches"] += 1
-            if corr > 0:
-                g["corrs"].add(corr)
             g["gpu_events"].append((gts, gdur, corr))
             if gname:
                 kstat = g["kernel_stats"][gname]
@@ -245,7 +242,6 @@ def run_pure_json_fallback(events: List[Dict[str, Any]], result: "TraceLensAdapt
                 kernel_breakdown=k_breakdown,
             )
         )
-        result.op_correlations[key] = g["corrs"]
         result.op_gpu_events[key] = g["gpu_events"]
 
 

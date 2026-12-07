@@ -188,15 +188,8 @@ def _populate_cp_info(
             max_end = end_ts if max_end is None else max(max_end, end_ts)
 
         corr = int(row.get("correlation", -1))
-        stream = int(row.get("stream", -1))
-        s_name = str(row.get("s_name", ""))
-
         if corr > 0:
             result.cp_correlations.add(corr)
-        if stream != -1:
-            cp.cp_gpu_keys.add((int(round(start_ts)), int(round(dur)), corr))
-        else:
-            cp.cp_cpu_keys.add((int(round(start_ts)), int(round(dur)), s_name))
 
     if min_start is not None and max_end is not None:
         cp.total_cp_duration_us = max_end - min_start

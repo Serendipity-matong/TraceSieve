@@ -31,8 +31,6 @@ class TraceLensAdapterResult:
     step_summary: StepSummary = field(default_factory=StepSummary)
     idle_gaps: List[IdleGapRecord] = field(default_factory=list)
     op_aggregates: List[OpAggregateRecord] = field(default_factory=list)
-    # Mapping from (op_name, call_site) -> set of GPU kernel correlation IDs
-    op_correlations: Dict[Tuple[str, str], Set[int]] = field(default_factory=dict)
     # Mapping from (op_name, call_site) -> list of (ts, dur, corr) for GPU kernels
     op_gpu_events: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = field(default_factory=dict)
     dataloader_profile: DataLoaderProfile = field(default_factory=DataLoaderProfile)
@@ -231,7 +229,6 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
                 "bound_type": infer_bound_type(op_name, op_cat),
                 "sample_kernels": set(),
                 "kernel_stats": defaultdict(lambda: [0, 0.0]),
-                "corrs": set(),
                 "gpu_events": [],
             }
 
@@ -251,8 +248,6 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
             corr = int(g_args.get("correlation", g_args.get("External id", -1)) or -1)
             gdur = float(ge.get("dur", 0.0) or 0.0)
             gname = str(ge.get("name", ""))
-            if corr > 0:
-                g["corrs"].add(corr)
             g["gpu_events"].append((float(ge.get("ts", 0.0)), gdur, corr))
             if gname:
                 kstat = g["kernel_stats"][gname]
@@ -291,7 +286,6 @@ def _extract_op_aggregates_from_tree(perf, result: TraceLensAdapterResult) -> No
                 kernel_breakdown=k_breakdown,
             )
         )
-        result.op_correlations[key] = g["corrs"]
         result.op_gpu_events[key] = g["gpu_events"]
 
 

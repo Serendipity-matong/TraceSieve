@@ -8,7 +8,7 @@ step-time gains are expressed in milliseconds (ms) for readability.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -65,7 +65,7 @@ class StepSummary(BaseModel):
 
 
 class CriticalPathInfo(BaseModel):
-    """Summary of HTA Critical Path analysis mapped to event fingerprints."""
+    """Summary of HTA Critical Path analysis and timeline intervals."""
 
     succeeded: bool = False
     rank: int = 0
@@ -73,11 +73,7 @@ class CriticalPathInfo(BaseModel):
     step_instance_id: Optional[int] = None
     total_cp_duration_us: float = 0.0
     bound_breakdown_pct: Dict[str, float] = Field(default_factory=dict)
-    # Fingerprints of GPU events on the critical path: (ts_int, dur_int, correlation_int)
-    cp_gpu_keys: Set[Tuple[int, int, int]] = Field(default_factory=set)
-    # Fingerprints of CPU events on the critical path: (ts_int, dur_int, name)
-    cp_cpu_keys: Set[Tuple[int, int, str]] = Field(default_factory=set)
-    # Fallback time intervals [start_us, end_us] of critical path edges/nodes
+    # Time intervals [start_us, end_us] of critical path edges/nodes
     cp_intervals: List[Tuple[float, float]] = Field(default_factory=list)
     notes: List[str] = Field(default_factory=list)
 
