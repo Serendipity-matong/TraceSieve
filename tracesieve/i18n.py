@@ -101,38 +101,28 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
     fam_gpu_ms = float(ev.get("total_family_gpu_ms", 0.0))
     share = float(ev.get("scalar_simt_window_share_pct", 0.0))
 
-    fwd = ev.get("forward")
-    bwd = ev.get("backward")
-    unk = ev.get("unknown")
-    fwd_ms = float(fwd.get("scalar_simt_total_ms", 0.0)) if isinstance(fwd, dict) else 0.0
-    bwd_ms = float(bwd.get("scalar_simt_total_ms", 0.0)) if isinstance(bwd, dict) else 0.0
-    unk_ms = float(unk.get("scalar_simt_total_ms", 0.0)) if isinstance(unk, dict) else 0.0
-    fwd_hit = isinstance(fwd, dict) and int(fwd.get("scalar_simt_kernel_count", 0)) > 0
-    bwd_hit = isinstance(bwd, dict) and int(bwd.get("scalar_simt_kernel_count", 0)) > 0
-    unk_hit = isinstance(unk, dict) and int(unk.get("scalar_simt_kernel_count", 0)) > 0
-
-    if fwd_hit and bwd_hit:
-        if unk_hit:
-            dur_str = f"共 {_fmt_ms(tot_ms)}：前向 {_fmt_ms(fwd_ms)} + 反向 {_fmt_ms(bwd_ms)} + 未归属 {_fmt_ms(unk_ms)}"
-        else:
-            dur_str = f"前向 {_fmt_ms(fwd_ms)} + 反向 {_fmt_ms(bwd_ms)}"
-        title = f"`{fam}` 前向与反向均命中非 Tensor Core 标量/SIMT kernel（{dur_str}）"
-    elif fwd_hit:
-        dur_str = (
-            f"共 {_fmt_ms(tot_ms)}：前向 {_fmt_ms(fwd_ms)} + 未归属 {_fmt_ms(unk_ms)}"
-            if unk_hit
-            else _fmt_ms(fwd_ms)
-        )
-        title = f"`{fam}` 前向命中非 Tensor Core 标量/SIMT kernel（{dur_str}）"
-    elif bwd_hit:
-        dur_str = (
-            f"共 {_fmt_ms(tot_ms)}：反向 {_fmt_ms(bwd_ms)} + 未归属 {_fmt_ms(unk_ms)}"
-            if unk_hit
-            else _fmt_ms(bwd_ms)
-        )
-        title = f"`{fam}` 反向命中非 Tensor Core 标量/SIMT kernel（{dur_str}）"
+    hits = [
+        (key, label, float(dp.get("scalar_simt_total_ms", 0.0)))
+        for key, label in (("forward", "前向"), ("backward", "反向"), ("unknown", "未归属"))
+        for dp in (ev.get(key),)
+        if isinstance(dp, dict) and int(dp.get("scalar_simt_kernel_count", 0)) > 0
+    ]
+    hit_keys = {k for k, _, _ in hits}
+    if {"forward", "backward"} <= hit_keys:
+        scope = "前向与反向均"
+    elif "forward" in hit_keys:
+        scope = "前向"
+    elif "backward" in hit_keys:
+        scope = "反向"
     else:
-        title = f"`{fam}` 命中非 Tensor Core 标量/SIMT kernel（{_fmt_ms(tot_ms)}）"
+        scope = ""
+
+    if len(hits) <= 1:
+        dur_str = _fmt_ms(hits[0][2] if hits else tot_ms)
+    else:
+        parts = " + ".join(f"{lbl} {_fmt_ms(ms)}" for _, lbl, ms in hits)
+        dur_str = f"共 {_fmt_ms(tot_ms)}：{parts}" if "unknown" in hit_keys else parts
+    title = f"`{fam}` {scope}命中非 Tensor Core 标量/SIMT kernel（{dur_str}）"
 
     dir_parts: List[str] = []
     for key, label in (("forward", "前向"), ("backward", "反向"), ("unknown", "未归属方向")):

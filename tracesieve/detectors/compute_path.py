@@ -20,6 +20,30 @@ def _fmt_dur(us: float) -> str:
     return f"{us / 1000.0:.2f}ms"
 
 
+def _build_scalar_title(fam: ComputeFamilyProfile) -> str:
+    hits = [
+        (tag, dp.scalar_simt_total_us)
+        for tag, dp in (("fwd", fam.forward), ("bwd", fam.backward), ("unattributed", fam.unknown))
+        if dp is not None and dp.scalar_simt_kernel_count > 0
+    ]
+    tags = {tag for tag, _ in hits}
+    if {"fwd", "bwd"} <= tags:
+        scope = "forward & backward both "
+    elif "fwd" in tags:
+        scope = "forward "
+    elif "bwd" in tags:
+        scope = "backward "
+    else:
+        scope = ""
+
+    if len(hits) <= 1:
+        dur_label = _fmt_dur(hits[0][1] if hits else fam.total_scalar_simt_us)
+    else:
+        parts = " + ".join(f"{_fmt_dur(us)} {tag}" for tag, us in hits)
+        dur_label = f"{_fmt_dur(fam.total_scalar_simt_us)} total: {parts}" if "unattributed" in tags else parts
+    return f"`{fam.family}` {scope}hit non-Tensor-Core scalar/SIMT kernels ({dur_label})"
+
+
 def _direction_evidence(dp: ComputeDirectionProfile) -> Dict[str, Any]:
     return {
         "op_names": dp.op_names,
@@ -98,7 +122,6 @@ class ScalarComputePathDetector(BaseDetector):
             unk = fam.unknown
             fwd_hit = fwd is not None and fwd.scalar_simt_kernel_count > 0
             bwd_hit = bwd is not None and bwd.scalar_simt_kernel_count > 0
-            unk_hit = unk is not None and unk.scalar_simt_kernel_count > 0
 
             # Conservative 40% reduction estimate on matched scalar/SIMT compute kernel time
             est_gain_ms = round((0.40 * fam.total_scalar_simt_us) / 1000.0, 2)
@@ -112,42 +135,7 @@ class ScalarComputePathDetector(BaseDetector):
             else:
                 severity = classify_severity(est_gain_ms, max(ir.step_summary.total_time_ms, fam_window / 1000.0))
 
-            if fwd_hit and bwd_hit:
-                assert fwd is not None and bwd is not None
-                if unk_hit and unk is not None:
-                    dur_label = (
-                        f"{_fmt_dur(fam.total_scalar_simt_us)} total: "
-                        f"{_fmt_dur(fwd.scalar_simt_total_us)} fwd + "
-                        f"{_fmt_dur(bwd.scalar_simt_total_us)} bwd + "
-                        f"{_fmt_dur(unk.scalar_simt_total_us)} unattributed"
-                    )
-                else:
-                    dur_label = f"{_fmt_dur(fwd.scalar_simt_total_us)} fwd + {_fmt_dur(bwd.scalar_simt_total_us)} bwd"
-                title = (
-                    f"`{fam.family}` forward & backward both hit non-Tensor-Core scalar/SIMT kernels "
-                    f"({dur_label})"
-                )
-            elif fwd_hit and fwd is not None:
-                dur_label = (
-                    f"{_fmt_dur(fam.total_scalar_simt_us)} total: "
-                    f"{_fmt_dur(fwd.scalar_simt_total_us)} fwd + {_fmt_dur(unk.scalar_simt_total_us)} unattributed"
-                    if (unk_hit and unk is not None)
-                    else _fmt_dur(fwd.scalar_simt_total_us)
-                )
-                title = f"`{fam.family}` forward hit non-Tensor-Core scalar/SIMT kernels ({dur_label})"
-            elif bwd_hit and bwd is not None:
-                dur_label = (
-                    f"{_fmt_dur(fam.total_scalar_simt_us)} total: "
-                    f"{_fmt_dur(bwd.scalar_simt_total_us)} bwd + {_fmt_dur(unk.scalar_simt_total_us)} unattributed"
-                    if (unk_hit and unk is not None)
-                    else _fmt_dur(bwd.scalar_simt_total_us)
-                )
-                title = f"`{fam.family}` backward hit non-Tensor-Core scalar/SIMT kernels ({dur_label})"
-            else:
-                title = (
-                    f"`{fam.family}` hit non-Tensor-Core scalar/SIMT kernels "
-                    f"({_fmt_dur(fam.total_scalar_simt_us)})"
-                )
+            title = _build_scalar_title(fam)
 
             evidence: Dict[str, Any] = {
                 "compute_family": fam.family,
