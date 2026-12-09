@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from tracesieve.analyzers.critical_path import analyze_critical_path
 from tracesieve.analyzers.distributed import analyze_distributed
 from tracesieve.analyzers.op_tree import build_op_tree
 from tracesieve.analyzers.timeline import analyze_timeline
@@ -141,3 +142,39 @@ def test_native_distributed_detects_straggler_overlap_and_comm_skew() -> None:
     assert s.comm_comp_overlap_pct_by_rank[3] > 60.0
     # Fast rank 0 overlapped 4ms out of 16ms total comm -> 25.0%
     assert abs(s.comm_comp_overlap_pct_by_rank[0] - 25.0) < 0.5
+
+
+def test_native_critical_path_filters_hidden_stream_attributes_dl_and_sync_jump() -> None:
+    """Critical path must exclude hidden aux-stream kernels, attribute DataLoader wait, and follow sync jumps."""
+    events = [
+        # ProfilerStep#1 spans [0, 20000]
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 0.0, "dur": 20000.0},
+        # DataLoader wait on host: [0, 8000]
+        {"ph": "X", "cat": "user_annotation", "name": "enumerate(DataLoader)#_MultiProcessingDataLoaderIter.__next__", "pid": 1, "tid": 1, "ts": 0.0, "dur": 8000.0},
+        # Host launches main-stream GEMM (corr=10) and hidden aux-stream kernel (corr=11) right after DataLoader
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 8010.0, "dur": 20.0, "args": {"correlation": 10}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 8040.0, "dur": 20.0, "args": {"correlation": 11}},
+        # Main stream GEMM executes [8050, 14050] (6ms)
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 8050.0, "dur": 6000.0, "args": {"correlation": 10, "stream": 7}},
+        # Hidden aux-stream kernel executes [8100, 10100] (completely hidden behind GEMM!)
+        {"ph": "X", "cat": "kernel", "name": "hidden_aux_kernel", "pid": 0, "tid": 8, "ts": 8100.0, "dur": 2000.0, "args": {"correlation": 11, "stream": 8}},
+        # Host blocks in cudaStreamSynchronize waiting for GEMM to finish at 14050
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 1, "ts": 8100.0, "dur": 5960.0, "args": {"correlation": 12}},
+        # After sync finishes (14060), host does 5.94ms of CPU work until 20000 (no final GPU kernel)
+        {"ph": "X", "cat": "cpu_op", "name": "aten::item", "pid": 1, "tid": 1, "ts": 14060.0, "dur": 5940.0},
+    ]
+
+    res = analyze_critical_path(events, rank=0)
+    cp = res.critical_path
+    assert cp.succeeded is True
+    assert abs(cp.total_cp_duration_us - 20000.0) < 1.0
+    # Sync jump must put main GEMM (corr=10) on CP, while hidden aux kernel (corr=11) is NOT on CP
+    assert 10 in res.cp_correlations
+    assert 11 not in res.cp_correlations
+    # DataLoader [0, 8000] = 40% of 20ms
+    assert abs(res.cp_data_loading_us - 8000.0) < 100.0
+    assert 35.0 <= cp.bound_breakdown_pct.get("data_loading", 0.0) <= 45.0
+    # Main GEMM [8050, 14050] = 30% of 20ms
+    assert 25.0 <= cp.bound_breakdown_pct.get("gpu_compute", 0.0) <= 35.0
+    # Post-sync CPU work [14050, 20000] = ~30% of 20ms
+    assert 25.0 <= cp.bound_breakdown_pct.get("cpu_bound", 0.0) <= 35.0
