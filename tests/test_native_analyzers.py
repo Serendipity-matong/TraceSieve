@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 from tracesieve.analyzers.op_tree import build_op_tree
+from tracesieve.analyzers.timeline import analyze_timeline
 
 
 def test_native_op_tree_innermost_attribution_and_module_call_site() -> None:
@@ -69,3 +70,44 @@ def test_native_op_tree_scales_linearly() -> None:
     assert len(res.op_aggregates) == 1
     assert res.op_aggregates[0].call_count == n
     assert res.op_aggregates[0].call_site == "block.py(10): fwd"
+
+
+def test_native_timeline_distinguishes_stream_wait_sync_and_starvation() -> None:
+    """Native timeline must separate queued StreamWaitEvent waits, sync drains, and CPU starvation."""
+    events = [
+        # Kernel 1: [1000, 1100]
+        {"ph": "X", "cat": "cuda_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 990.0, "dur": 5.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "k1", "pid": 0, "tid": 2, "ts": 1000.0, "dur": 100.0, "args": {"correlation": 1, "stream": 2}},
+        # Gap 1: [1100, 5100] (4000us) — host submits hipStreamWaitEvent + hipLaunchKernel immediately at 1110,
+        # then a blocking hipMemcpyWithStream also gets stuck behind it; submit_latency=3985us -> UNEXPLAINED_GPU_WAIT
+        {"ph": "X", "cat": "hip_runtime", "name": "hipStreamWaitEvent", "pid": 1, "tid": 1, "ts": 1105.0, "dur": 5.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 1110.0, "dur": 5.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipMemcpyWithStream", "pid": 1, "tid": 1, "ts": 1120.0, "dur": 3990.0},
+        {"ph": "X", "cat": "kernel", "name": "k2", "pid": 0, "tid": 3, "ts": 5100.0, "dur": 100.0, "args": {"correlation": 2, "stream": 3}},
+        # Gap 2: [5200, 6200] (1000us) — explicit hipFree sync drain before k3 launch
+        {"ph": "X", "cat": "cpu_op", "name": "aten::conv2d", "pid": 1, "tid": 1, "ts": 5210.0, "dur": 950.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipFree", "pid": 1, "tid": 1, "ts": 5220.0, "dur": 920.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 6180.0, "dur": 5.0, "args": {"correlation": 3}},
+        {"ph": "X", "cat": "kernel", "name": "k3", "pid": 0, "tid": 3, "ts": 6200.0, "dur": 100.0, "args": {"correlation": 3, "stream": 3}},
+        # Gap 3: [6300, 7300] (1000us) — CPU starvation (no sync, next kernel launched right before 7300)
+        {"ph": "X", "cat": "python_function", "name": "model.py(99): prep", "pid": 1, "tid": 1, "ts": 6290.0, "dur": 1020.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 7285.0, "dur": 5.0, "args": {"correlation": 4}},
+        {"ph": "X", "cat": "kernel", "name": "rcclKernel_AllReduce_Sum_bf16", "pid": 0, "tid": 4, "ts": 7300.0, "dur": 200.0, "args": {"correlation": 4, "stream": 4}},
+    ]
+
+    tl = analyze_timeline(events)
+    assert abs(tl.step_summary.total_time_us - 6500.0) < 1e-3
+    assert abs(tl.step_summary.compute_us - 300.0) < 1e-3
+    assert abs(tl.step_summary.exposed_comm_us - 200.0) < 1e-3
+    assert abs(tl.step_summary.true_idle_us - 6000.0) < 1e-3
+    assert len(tl.idle_gaps) == 3
+
+    g0, g1, g2 = tl.idle_gaps
+    assert g0.label == "UNEXPLAINED_GPU_WAIT"
+    assert g0.top_runtime == "hipStreamWaitEvent"
+    assert g0.submit_latency_us >= 3980.0
+    assert g1.drain_type == "sync_drain"
+    assert g1.sync_call_name == "hipFree"
+    assert g2.drain_type == "starved"
+    assert g2.label == "CPU_OP_DOMINATED"
+    assert "model.py(99): prep" in (g2.call_stack or "")
