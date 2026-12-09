@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from tracesieve.analyzers.distributed import analyze_distributed
 from tracesieve.analyzers.op_tree import build_op_tree
 from tracesieve.analyzers.timeline import analyze_timeline
 
@@ -111,3 +112,32 @@ def test_native_timeline_distinguishes_stream_wait_sync_and_starvation() -> None
     assert g2.drain_type == "starved"
     assert g2.label == "CPU_OP_DOMINATED"
     assert "model.py(99): prep" in (g2.call_stack or "")
+
+
+def test_native_distributed_detects_straggler_overlap_and_comm_skew() -> None:
+    """Multi-rank analyzer must detect slow-compute straggler rank and clock-offset-proof collective skew."""
+    # 4 ranks: ranks 0,1,2 do 20ms compute + wait 12ms in AllReduce; rank 3 (straggler) does 30ms compute + 2ms AllReduce
+    preloaded = {}
+    for r in range(4):
+        comp_dur = 30_000.0 if r == 3 else 20_000.0
+        comm_dur = 2_000.0 if r == 3 else 12_000.0
+        # Deliberately shift each rank's clock by different offsets to prove clock-offset immunity
+        t0 = 1_000_000.0 + r * 77_000.0
+        preloaded[r] = [
+            {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": t0, "dur": comp_dur},
+            # Overlapped small AllGather during compute
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllGather", "pid": 0, "tid": 8, "ts": t0 + 1000.0, "dur": 4_000.0},
+            # Exposed barrier AllReduce after compute
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce_Sum_bf16", "pid": 0, "tid": 8, "ts": t0 + comp_dur, "dur": comm_dur},
+        ]
+
+    res = analyze_distributed({r: f"rank_{r}.json" for r in range(4)}, preloaded_events=preloaded)
+    s = res.straggler_info
+    assert s.analyzed is True
+    assert s.potential_straggler_ranks == [3]
+    assert abs(s.max_comm_skew_us - 10_000.0) < 1e-3
+    assert s.worst_collective_name == "ncclDevKernel_AllReduce_Sum_bf16"
+    # Rank 3 overlapped 4ms out of 6ms total comm -> 66.67%
+    assert s.comm_comp_overlap_pct_by_rank[3] > 60.0
+    # Fast rank 0 overlapped 4ms out of 16ms total comm -> 25.0%
+    assert abs(s.comm_comp_overlap_pct_by_rank[0] - 25.0) < 0.5
