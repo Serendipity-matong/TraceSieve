@@ -208,7 +208,7 @@ def test_detects_generic_scalar_compute_path_across_backends(tmp_path: Path) -> 
     trace_file = tmp_path / "generic_scalar_compute_paths.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     by_fam = {f.family: f for f in report.ir.compute_path_profile.families}
     assert "spconv" in by_fam and "gemm" in by_fam
 
@@ -407,7 +407,7 @@ def test_single_rank_exposed_comm_reports_collective_kernel_breakdown(tmp_path: 
     trace_file = tmp_path / "single_rank_nccl_latency.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     si = report.ir.straggler_info
     assert si.total_comm_kernel_count == 150
     assert len(si.top_comm_kernels) == 1

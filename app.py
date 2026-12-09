@@ -14,12 +14,12 @@ from tracesieve.reporter import render_comparison_markdown, render_markdown_repo
 st.set_page_config(page_title="TraceSieve — PyTorch Trace Diagnosis", layout="wide")
 st.title("TraceSieve — Critical-Path-Aware PyTorch Trace Diagnosis")
 st.caption(
-    "Fusing HTA (Critical Path & Straggler) + TraceLens (Trace2Tree, Roofline & Idle Attribution) "
-    "+ Dynamic-Shape / Ragged Loop Detection."
+    "Standalone PyTorch Kineto trace analyzer: native op-to-kernel tree, GPU timeline & idle attribution, "
+    "multi-rank straggler/skew analysis, causal critical path DAG, and specialized bottleneck detectors."
 )
 
 mode = st.sidebar.radio("Mode", ["Single / Multi-Rank Diagnosis", "A/B Before vs. After Diff"])
-use_hta = st.sidebar.checkbox("Enable HTA Critical Path & Straggler", value=True)
+enable_cp = st.sidebar.checkbox("Enable Step-Scoped Critical Path Analysis", value=True)
 report_lang_label = st.sidebar.selectbox("Report Language / 报告语言", ["中文", "English"])
 report_lang = "zh" if report_lang_label == "中文" else "en"
 
@@ -38,10 +38,10 @@ if mode == "Single / Multi-Rank Diagnosis":
         accept_multiple_files=True,
     )
     if uploads and st.button("Run Diagnosis", type="primary"):
-        with st.spinner("Sifting trace through HTA + TraceLens + Detectors..."):
+        with st.spinner("Analyzing trace with TraceSieve native engine..."):
             with tempfile.TemporaryDirectory() as tmp:
                 trace_target = _save_uploads(uploads, Path(tmp))
-                report = analyze_trace(trace_target, use_hta=use_hta)
+                report = analyze_trace(trace_target, enable_critical_path=enable_cp)
 
         s = report.ir.step_summary
         c1, c2, c3, c4 = st.columns(4)
@@ -100,7 +100,7 @@ else:
                 cand_dir.mkdir()
                 b_target = _save_uploads(base_files, base_dir)
                 c_target = _save_uploads(cand_files, cand_dir)
-                comp = compare_traces(b_target, c_target, use_hta=use_hta)
+                comp = compare_traces(b_target, c_target, enable_critical_path=enable_cp)
 
         md = render_comparison_markdown(comp, lang=report_lang)
         st.markdown(md)

@@ -89,7 +89,7 @@ class StragglerCommDetector(BaseDetector):
                     summary=(
                         f"Exposed (non-overlapped) collective communication consumes {exposed_comm_us/1000:.2f}ms "
                         f"({exposed_comm_us/total_us*100:.1f}% of total window)"
-                        + (f", HTA comm-comp overlap = {overlap_pct:.1f}%." if overlap_pct is not None else ".")
+                        + (f", comm-comp overlap = {overlap_pct:.1f}%." if overlap_pct is not None else ".")
                         + top_comm_phrase
                     ),
                     evidence=evidence,
@@ -108,8 +108,8 @@ class StragglerCommDetector(BaseDetector):
                     estimated_step_gain_ms=round(est_gain_ms, 2),
                     critical_path_backed=False,
                     summary=(
-                        f"HTA identified potential straggler rank(s) {s.potential_straggler_ranks}; "
-                        f"TraceLens NCCL skew reached {s.max_comm_skew_us/1000:.2f}ms."
+                        f"Multi-rank analysis identified potential straggler rank(s) {s.potential_straggler_ranks}; "
+                        f"collective skew reached {s.max_comm_skew_us/1000:.2f}ms."
                     ),
                     evidence={
                         "potential_straggler_ranks": s.potential_straggler_ranks,

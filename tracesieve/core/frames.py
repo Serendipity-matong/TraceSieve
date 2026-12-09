@@ -42,7 +42,7 @@ def dedup_frames(frames: List[str]) -> List[str]:
 
 
 def shorten_call_stack(stack: Any, max_frames: int = 4) -> str:
-    """Normalize and shorten a TraceLens or raw Python call stack to its innermost frames."""
+    """Normalize and shorten a raw Python call stack to its innermost frames."""
     if isinstance(stack, str) and stack.strip().startswith("["):
         try:
             parsed = ast.literal_eval(stack)

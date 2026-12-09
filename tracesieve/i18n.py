@@ -437,7 +437,7 @@ def _zh_straggler_comm(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, L
         ranks = ev.get("potential_straggler_ranks", [])
         skew_ms = float(ev.get("max_comm_skew_ms", 0.0))
         title = f"检测到多卡慢卡拖尾（Straggler Rank: {ranks}）"
-        summary = f"HTA 识别出潜在慢卡 rank {ranks}，TraceLens 测得最大 NCCL 通信起始偏移（skew）达 {skew_ms:.2f}ms。"
+        summary = f"多卡分析识别出潜在慢卡 rank {ranks}，最大集合通信偏移（skew）达 {skew_ms:.2f}ms。"
         root_cause = "各 rank 间的计算量或数据加载不均衡，导致快卡提前进入集合通信屏障空等慢卡。"
         recs = [
             "重点排查慢卡 rank 的 DataLoader 延迟与样本序列/patch 长度分布。",

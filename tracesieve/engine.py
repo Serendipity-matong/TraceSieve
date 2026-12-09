@@ -1,14 +1,21 @@
-"""Core TraceSieve fusion orchestrator: combines HTA macro views with TraceLens micro views."""
+"""Core TraceSieve orchestrator powered exclusively by TraceSieve's native analyzers."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from .adapters import run_hta_analysis, run_tracelens_analysis
+from .analyzers import (
+    OpTreeResult,
+    analyze_critical_path,
+    analyze_distributed,
+    analyze_timeline,
+    build_op_tree,
+)
 from .core.intervals import interval_overlap_us
 from .core.loader import discover_trace_files, pick_steady_state_step, probe_capabilities
 from .detectors import DEFAULT_DETECTORS, BaseDetector
+from .extractors import run_extractors
 from .schema import (
     ComparisonMetricDiff,
     ComparisonReport,
@@ -26,7 +33,7 @@ def analyze_trace(
     rank: Optional[int] = None,
     step: Optional[int] = None,
     annotation: Optional[str] = None,
-    use_hta: bool = True,
+    enable_critical_path: bool = True,
     detectors: Optional[List[BaseDetector]] = None,
 ) -> DiagnosisReport:
     """Analyze a single PyTorch Kineto trace file or multi-rank trace directory."""
@@ -34,26 +41,19 @@ def analyze_trace(
     primary_rank = rank if (rank is not None and rank in rank_files) else sorted(rank_files.keys())[0]
 
     caps, raw_trace = probe_capabilities(rank_files, primary_rank)
-    chosen_step, _ = pick_steady_state_step(caps.profiler_steps, step)
+    primary_events = raw_trace.get("traceEvents", [])
 
-    # 1. Macro analysis via HTA (critical path + multi-rank straggler)
-    hta_res = (
-        run_hta_analysis(
-            rank_files=rank_files,
-            primary_rank=primary_rank,
-            capabilities=caps,
-            requested_step=chosen_step,
-            annotation=annotation,
-            pin_rank=(rank is not None),
-        )
-        if use_hta
+    # 1. Multi-rank macro analysis (straggler detection, comm-comp overlap, collective skew)
+    dist_res = (
+        analyze_distributed(rank_files, preloaded_events={primary_rank: primary_events})
+        if len(rank_files) > 1
         else None
     )
 
-    # If HTA flagged a straggler rank and user didn't pin a rank, focus micro-analysis on that rank
+    # If multi-rank analysis flagged a straggler and user didn't pin a rank, focus micro-analysis there
     focus_rank = primary_rank
-    if rank is None and hta_res and hta_res.straggler_info.potential_straggler_ranks:
-        cand = hta_res.straggler_info.potential_straggler_ranks[0]
+    if rank is None and dist_res and dist_res.straggler_info.potential_straggler_ranks:
+        cand = dist_res.straggler_info.potential_straggler_ranks[0]
         if cand in rank_files:
             focus_rank = cand
 
@@ -62,47 +62,61 @@ def analyze_trace(
     else:
         focus_caps, focus_raw = probe_capabilities(rank_files, focus_rank)
 
-    # 2. Micro analysis via TraceLens (Trace2Tree, IdleTimeAnalyser, Op+Shape agg, NCCL skew)
-    tl_res = run_tracelens_analysis(
-        rank_files=rank_files,
-        primary_rank=focus_rank,
-        capabilities=focus_caps,
-        raw_trace=focus_raw,
+    focus_events = focus_raw.get("traceEvents", [])
+    chosen_step, chosen_step_idx = pick_steady_state_step(focus_caps.profiler_steps, step)
+
+    # 2. Native single-rank extractors & micro analyzers (all sharing one parsed event list)
+    ext = run_extractors(focus_events)
+    tl_res = analyze_timeline(
+        focus_events,
+        dataloader_intervals=ext.dataloader_intervals,
+        rank=focus_rank,
     )
     tl_res.step_summary.step_id = chosen_step
+    op_res = build_op_tree(focus_events)
 
-    # 3. Fuse HTA Critical Path onto TraceLens ops, idle gaps, and DataLoader intervals
+    # 3. Native step-scoped causal Critical Path DAG
+    cp_res = (
+        analyze_critical_path(
+            focus_events,
+            rank=focus_rank,
+            annotation=annotation,
+            instance_id=chosen_step_idx,
+            main_pid=ext.dataloader_profile.main_pid,
+        )
+        if enable_critical_path
+        else None
+    )
+
+    # 4. Assemble UnifiedTraceIR
     ir = UnifiedTraceIR(
         source_paths=[rank_files[r] for r in sorted(rank_files.keys())],
         primary_rank=focus_rank,
         capabilities=focus_caps,
         step_summary=tl_res.step_summary,
         idle_gaps=tl_res.idle_gaps,
-        op_aggregates=tl_res.op_aggregates,
-        dataloader_profile=tl_res.dataloader_profile,
-        checkpoint_profile=tl_res.checkpoint_profile,
-        compute_path_profile=tl_res.compute_path_profile,
-        dataloader_wait_us=tl_res.dataloader_wait_us,
-        dataloader_call_count=tl_res.dataloader_call_count,
-        warnings=list(tl_res.warnings),
+        op_aggregates=op_res.op_aggregates,
+        dataloader_profile=ext.dataloader_profile,
+        checkpoint_profile=ext.checkpoint_profile,
+        compute_path_profile=ext.compute_path_profile,
+        dataloader_wait_us=ext.dataloader_profile.main_wait_us,
+        dataloader_call_count=ext.dataloader_profile.main_wait_count,
     )
 
-    # Compute exact GPU-idle time during main-process DataLoader waits:
-    # For each main wait [s, e], idle_during_wait = (e - s) - overlap([s, e], gpu_busy_intervals).
-    # This handles both mid-step overlaps with busy GPU kernels AND leading waits before the first kernel.
-    if tl_res.dataloader_intervals:
+    # Exact GPU-idle time during main-process DataLoader waits
+    if ext.dataloader_intervals:
         if tl_res.gpu_busy_intervals:
             ir.dataloader_profile.main_gpu_idle_us = sum(
                 max(0.0, (e - s) - interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
-                for s, e in tl_res.dataloader_intervals
+                for s, e in ext.dataloader_intervals
             )
         elif ir.idle_gaps:
             sorted_gaps = sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
             ir.dataloader_profile.main_gpu_idle_us = sum(
-                interval_overlap_us(s, e, sorted_gaps) for s, e in tl_res.dataloader_intervals
+                interval_overlap_us(s, e, sorted_gaps) for s, e in ext.dataloader_intervals
             )
 
-    # Compute exact GPU-idle time during each model checkpoint save
+    # Exact GPU-idle time during each model checkpoint save
     if ir.checkpoint_profile.saves:
         sorted_gaps = (
             sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
@@ -121,37 +135,32 @@ def analyze_trace(
             total_ckpt_idle += save.gpu_idle_us
         ir.checkpoint_profile.total_gpu_idle_us = total_ckpt_idle
 
-    if hta_res is not None:
-        ir.critical_path = hta_res.critical_path
-        ir.straggler_info = hta_res.straggler_info
-        ir.warnings.extend(hta_res.warnings)
+    if dist_res is not None:
+        ir.straggler_info = dist_res.straggler_info
 
-        # Backfill step_summary from HTA temporal breakdown if TraceLens timeline was empty
-        if ir.step_summary.total_time_us <= 0 and focus_rank in hta_res.temporal_by_rank:
-            tb = hta_res.temporal_by_rank[focus_rank]
-            ir.step_summary.total_time_us = tb["total_us"]
-            ir.step_summary.compute_us = tb["compute_us"]
-            ir.step_summary.exposed_comm_us = tb["non_compute_us"]
-            ir.step_summary.true_idle_us = tb["idle_us"]
+    if ext.top_comm_kernels:
+        ir.straggler_info.total_comm_kernel_count = ext.total_comm_kernel_count
+        ir.straggler_info.top_comm_kernels = ext.top_comm_kernels
 
-        if hta_res.critical_path.succeeded and hta_res.critical_path.rank == focus_rank:
-            _align_critical_path(ir, hta_res.cp_correlations, hta_res.critical_path.cp_intervals, tl_res)
-            if hta_res.cp_data_loading_us > ir.dataloader_cp_us:
-                ir.dataloader_cp_us = hta_res.cp_data_loading_us
-        elif hta_res.critical_path.succeeded and hta_res.critical_path.rank != focus_rank:
+    if cp_res is not None:
+        ir.critical_path = cp_res.critical_path
+        if cp_res.critical_path.succeeded and cp_res.critical_path.rank == focus_rank:
+            _align_critical_path(
+                ir,
+                cp_res.cp_correlations,
+                cp_res.critical_path.cp_intervals,
+                op_res,
+                ext.dataloader_intervals,
+            )
+            if cp_res.cp_data_loading_us > ir.dataloader_cp_us:
+                ir.dataloader_cp_us = cp_res.cp_data_loading_us
+        elif cp_res.critical_path.succeeded and cp_res.critical_path.rank != focus_rank:
             ir.warnings.append(
-                f"Skipped HTA critical-path alignment because HTA ran on rank {hta_res.critical_path.rank} "
-                f"while TraceLens focused on rank {focus_rank}."
+                f"Skipped critical-path alignment because critical path ran on rank {cp_res.critical_path.rank} "
+                f"while micro-analysis focused on rank {focus_rank}."
             )
 
-    if tl_res.max_comm_skew_us > 0:
-        ir.straggler_info.max_comm_skew_us = tl_res.max_comm_skew_us
-        ir.straggler_info.worst_collective_name = tl_res.worst_collective_name
-    if tl_res.top_comm_kernels:
-        ir.straggler_info.total_comm_kernel_count = tl_res.total_comm_kernel_count
-        ir.straggler_info.top_comm_kernels = tl_res.top_comm_kernels
-
-    # 4. Run pluggable bottleneck detectors on UnifiedTraceIR
+    # 5. Run pluggable bottleneck detectors on UnifiedTraceIR
     active_detectors = detectors if detectors is not None else DEFAULT_DETECTORS
     findings: List[Finding] = []
     for det in active_detectors:
@@ -166,11 +175,11 @@ def compare_traces(
     candidate_path: str | Path,
     baseline_label: str = "Baseline",
     candidate_label: str = "Optimized",
-    use_hta: bool = True,
+    enable_critical_path: bool = True,
 ) -> ComparisonReport:
-    """Compare two traces (e.g., before vs. after Ragged Padding optimization)."""
-    base_rep = analyze_trace(baseline_path, use_hta=use_hta)
-    cand_rep = analyze_trace(candidate_path, use_hta=use_hta)
+    """Compare two traces (e.g., before vs. after optimization)."""
+    base_rep = analyze_trace(baseline_path, enable_critical_path=enable_critical_path)
+    cand_rep = analyze_trace(candidate_path, enable_critical_path=enable_critical_path)
 
     b_sum = base_rep.ir.step_summary
     c_sum = cand_rep.ir.step_summary
@@ -220,12 +229,17 @@ def compare_traces(
     )
 
 
-def _align_critical_path(ir: UnifiedTraceIR, cp_corrs, cp_intervals: List[Tuple[float, float]], tl_res) -> None:
-    """Map HTA critical-path correlation IDs and time intervals onto TraceLens entities."""
-    # 1. Align op aggregates via GPU kernel correlation IDs (offset-proof!)
+def _align_critical_path(
+    ir: UnifiedTraceIR,
+    cp_corrs: Set[int],
+    cp_intervals: List[Tuple[float, float]],
+    op_res: OpTreeResult,
+    dataloader_intervals: List[Tuple[float, float]],
+) -> None:
+    """Map critical-path correlation IDs and time intervals onto ops, idle gaps, and DataLoader waits."""
     for op in ir.op_aggregates:
         key = (op.op_name, op.call_site)
-        gpu_events = tl_res.op_gpu_events.get(key, [])
+        gpu_events = op_res.op_gpu_events.get(key, [])
         cp_us = 0.0
         for gts, gdur, corr in gpu_events:
             if corr > 0 and corr in cp_corrs:
@@ -235,14 +249,12 @@ def _align_critical_path(ir: UnifiedTraceIR, cp_corrs, cp_intervals: List[Tuple[
         op.cp_gpu_us = cp_us
         op.cp_ratio = (cp_us / op.total_gpu_us) if op.total_gpu_us > 0 else 0.0
 
-    # 2. Align idle gaps via interval overlap with HTA critical path
     if cp_intervals:
         for gap in ir.idle_gaps:
             ov = interval_overlap_us(gap.start_us, gap.end_us, cp_intervals)
             gap.cp_overlap_ratio = (ov / gap.dur_us) if gap.dur_us > 0 else 0.0
             gap.on_critical_path = gap.cp_overlap_ratio >= 0.3
 
-        # 3. Align DataLoader wait intervals with critical path
         ir.dataloader_cp_us = sum(
-            interval_overlap_us(s, e, cp_intervals) for s, e in tl_res.dataloader_intervals
+            interval_overlap_us(s, e, cp_intervals) for s, e in dataloader_intervals
         )

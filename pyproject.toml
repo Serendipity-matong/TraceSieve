@@ -19,9 +19,6 @@ keywords = [
     "distributed-training",
 ]
 dependencies = [
-    "numpy>=1.24",
-    "pandas>=2.0",
-    "networkx>=3.0",
     "pydantic>=2.0",
 ]
 
@@ -29,10 +26,6 @@ dependencies = [
 ui = [
     "streamlit>=1.30",
     "plotly>=5.18",
-]
-engines = [
-    "HolisticTraceAnalysis",
-    "TraceLens @ git+https://github.com/AMD-AGI/TraceLens.git",
 ]
 dev = [
     "pytest>=8.0",

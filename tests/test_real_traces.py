@@ -1,4 +1,4 @@
-"""Integration tests on real bundled TraceLens & HTA public traces."""
+"""Integration tests on real public PyTorch Kineto traces."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from tracesieve import analyze_trace
 
 
-def test_real_bundled_tracelens_and_hta_traces() -> None:
+def test_real_public_kineto_traces() -> None:
     project_root = Path(__file__).resolve().parent.parent.parent
     qwen_trace = (
         project_root
@@ -24,16 +24,16 @@ def test_real_bundled_tracelens_and_hta_traces() -> None:
     hta_simple_add = project_root / "HolisticTraceAnalysis/tests/data/critical_path/simple_add"
 
     if qwen_trace.exists():
-        rep = analyze_trace(qwen_trace, use_hta=True)
+        rep = analyze_trace(qwen_trace, enable_critical_path=True)
         assert rep.ir.step_summary.total_time_ms > 0
         assert len(rep.ir.op_aggregates) > 0
 
     if bert_trace.exists():
-        rep_bert = analyze_trace(bert_trace, use_hta=True)
+        rep_bert = analyze_trace(bert_trace, enable_critical_path=True)
         assert "LAUNCH_OVERHEAD" in {f.category for f in rep_bert.findings}
 
     if owlv2_trace.exists():
-        rep_owl = analyze_trace(owlv2_trace, use_hta=True)
+        rep_owl = analyze_trace(owlv2_trace, enable_critical_path=True)
         assert rep_owl.ir.critical_path.succeeded is True
         assert rep_owl.ir.critical_path.bound_breakdown_pct.get("data_loading", 0.0) > 50.0
         dl_finding = next(f for f in rep_owl.findings if f.category == "DATALOADER_STARVATION")
@@ -45,7 +45,7 @@ def test_real_bundled_tracelens_and_hta_traces() -> None:
         rep_cp = analyze_trace(
             hta_simple_add,
             annotation="[param|pytorch.model.alex_net|0|0|0|measure|forward]",
-            use_hta=True,
+            enable_critical_path=True,
         )
         assert rep_cp.ir.critical_path.succeeded is True
         assert len(rep_cp.ir.critical_path.bound_breakdown_pct) > 0

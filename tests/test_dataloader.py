@@ -215,7 +215,7 @@ def test_merged_main_and_worker_dataloader_trace(tmp_path: Path) -> None:
     trace_file = tmp_path / "merged_main_5workers.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     dl = report.ir.dataloader_profile
 
     assert dl.main_wait_count == 6
@@ -325,7 +325,7 @@ def test_worker_logging_thread_queue_read_not_misattributed(tmp_path: Path) -> N
     trace_file = tmp_path / "worker_logging_read.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     dl = report.ir.dataloader_profile
     assert dl.slowest_batch is not None
     assert dl.slowest_batch.io_read_us == 0.0
@@ -337,7 +337,7 @@ def test_worker_logging_thread_queue_read_not_misattributed(tmp_path: Path) -> N
 
 
 def test_dataloader_partial_cp_window_guard() -> None:
-    """Partial-window HTA CP must not drastically undercount full-window DataLoader starvation."""
+    """Partial-window CP must not drastically undercount full-window DataLoader starvation."""
     ir = UnifiedTraceIR(
         source_paths=["dummy.json"],
         step_summary=StepSummary(total_time_us=1_000_000.0, true_idle_us=500_000.0),

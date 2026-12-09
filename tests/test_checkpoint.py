@@ -147,7 +147,7 @@ def test_detects_periodic_checkpoint_saves_separately(tmp_path: Path) -> None:
     trace_file = tmp_path / "periodic_ckpt.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     ckpt = report.ir.checkpoint_profile
     assert ckpt.save_count == 4
     assert ckpt.profiled_step_count == 4

@@ -1,7 +1,7 @@
 """Native multi-rank distributed analyzer (straggler detection, overlap, collective skew).
 
-Replaces HTA multi-rank temporal/straggler/overlap analysis and TraceLens
-`NcclAnalyser` with a fast, clock-offset-proof pure-Python analyzer.
+Provides fast, clock-offset-proof multi-rank GPU temporal breakdown, straggler
+identification, comm-comp overlap, and collective skew analysis in pure Python.
 """
 
 from __future__ import annotations

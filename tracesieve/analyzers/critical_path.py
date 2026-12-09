@@ -1,7 +1,7 @@
 """Native lightweight, dependency-free Critical Path analyzer for PyTorch Kineto traces.
 
-Replaces HTA's heavy pandas/networkx `CPGraph` with an O(N log N) causal
-backward-trace critical-path reconstructor over a target step/annotation window:
+Implements an O(N log N) causal backward-trace critical-path reconstructor over a
+target step/annotation window:
 - Follows GPU stream dependencies when the next kernel was already queued before
   the previous kernel finished (`t_prev_gpu >= t_launch`).
 - Jumps to the host CPU thread when the GPU was starved waiting for a launch

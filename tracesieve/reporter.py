@@ -45,7 +45,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
             "## 1. 总览",
             "",
             f"- **来源 Trace**：共 `{len(ir.source_paths)}` 个 rank（重点分析 rank `{ir.primary_rank}`）",
-            f"- **启用的引擎**：HTA=`{caps.hta_available}` | TraceLens=`{caps.tracelens_available}` | 关键路径分析=`{cp.succeeded}`",
+            f"- **分析引擎**：TraceSieve Native | 关键路径分析=`{cp.succeeded}`",
             f"- **Trace 特征**：输入形状=`{caps.has_input_shapes}` | Python 调用栈=`{caps.has_python_stacks}` | NCCL=`{caps.has_nccl_events}` | CUDA 同步=`{caps.has_cuda_sync_events}`",
             "",
             "| 指标 | 数值 | 占比 |",
@@ -65,7 +65,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
             "## 1. Executive Summary",
             "",
             f"- **Source Trace(s)**: `{len(ir.source_paths)}` rank(s) (focus rank `{ir.primary_rank}`)",
-            f"- **Engines Active**: HTA=`{caps.hta_available}` | TraceLens=`{caps.tracelens_available}` | Critical Path=`{cp.succeeded}`",
+            f"- **Analysis Engine**: TraceSieve Native | Critical Path=`{cp.succeeded}`",
             f"- **Trace Features**: Shapes=`{caps.has_input_shapes}` | Python Stacks=`{caps.has_python_stacks}` | NCCL=`{caps.has_nccl_events}` | CUDA Sync=`{caps.has_cuda_sync_events}`",
             "",
             "| Metric | Value | Share |",
@@ -81,9 +81,9 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
 
     if cp.succeeded and cp.bound_breakdown_pct:
         if is_zh:
-            lines.extend(["### HTA 关键路径瓶颈分布", "", "| 关键路径分量 | 占比 (%) |", "| :--- | ---: |"])
+            lines.extend(["### 关键路径瓶颈分布", "", "| 关键路径分量 | 占比 (%) |", "| :--- | ---: |"])
         else:
-            lines.extend(["### HTA Critical Path Boundedness", "", "| Critical Path Component | Share (%) |", "| :--- | ---: |"])
+            lines.extend(["### Critical Path Boundedness", "", "| Critical Path Component | Share (%) |", "| :--- | ---: |"])
         for k, v in sorted(cp.bound_breakdown_pct.items(), key=lambda x: -x[1]):
             lines.append(f"| `{k}` | `{v:.2f}%` |")
         lines.append("")
@@ -320,7 +320,7 @@ def _render_finding_detail(f: Finding, lang: str = "en") -> List[str]:
     is_zh = lang == "zh"
     title, summary, root_cause, recs, anti_recs = localize_finding(f, lang)
     if is_zh:
-        cp_note = "*（基于 HTA 关键路径加权）*" if f.critical_path_backed else "*（无完整关键路径图，基于启发式估算）*"
+        cp_note = "*（基于关键路径加权）*" if f.critical_path_backed else "*（无完整关键路径图，基于启发式估算）*"
         lines = [
             f"### {_BADGE[f.severity]} {title}",
             "",
@@ -330,7 +330,7 @@ def _render_finding_detail(f: Finding, lang: str = "en") -> List[str]:
             "- **关键证据**：",
         ]
     else:
-        cp_note = "*(weighted by HTA Critical Path)*" if f.critical_path_backed else "*(heuristic without full CP graph)*"
+        cp_note = "*(weighted by Critical Path)*" if f.critical_path_backed else "*(heuristic without full CP graph)*"
         lines = [
             f"### {_BADGE[f.severity]} {title}",
             "",

@@ -4,7 +4,6 @@ from .frames import dedup_frames, is_wrapper_frame, normalize_frame_name, shorte
 from .intervals import interval_overlap_us, keep_outermost_intervals, merge_intervals, overlaps_any_span
 from .loader import (
     discover_trace_files,
-    ensure_sibling_engines_on_path,
     load_raw_trace,
     pick_steady_state_step,
     probe_capabilities,
@@ -13,7 +12,6 @@ from .loader import (
 __all__ = [
     "dedup_frames",
     "discover_trace_files",
-    "ensure_sibling_engines_on_path",
     "interval_overlap_us",
     "is_wrapper_frame",
     "keep_outermost_intervals",

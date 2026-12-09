@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import json
 import re
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,32 +22,6 @@ _NON_TRACE_FILENAMES = frozenset(
         "summary.json",
     }
 )
-
-
-def ensure_sibling_engines_on_path() -> Tuple[bool, bool]:
-    """Allow local development with sibling HolisticTraceAnalysis / TraceLens checkouts."""
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    parent_dir = repo_root.parent
-    for sibling in ("HolisticTraceAnalysis", "TraceLens"):
-        candidate = parent_dir / sibling
-        if candidate.is_dir() and str(candidate) not in sys.path:
-            sys.path.insert(0, str(candidate))
-
-    hta_ok = False
-    tl_ok = False
-    try:
-        import hta  # noqa: F401
-
-        hta_ok = True
-    except Exception:
-        pass
-    try:
-        import TraceLens  # noqa: F401
-
-        tl_ok = True
-    except Exception:
-        pass
-    return hta_ok, tl_ok
 
 
 def discover_trace_files(path: str | Path) -> Dict[int, str]:
@@ -142,8 +115,7 @@ def probe_capabilities(
     primary_rank: int,
     raw_trace: Optional[Dict[str, Any]] = None,
 ) -> Tuple[TraceCapabilities, Dict[str, Any]]:
-    """Inspect trace capabilities so downstream adapters degrade gracefully."""
-    hta_ok, tl_ok = ensure_sibling_engines_on_path()
+    """Inspect trace capabilities so downstream analyzers and detectors degrade gracefully."""
     data = raw_trace if raw_trace is not None else load_raw_trace(rank_files[primary_rank])
     events = data.get("traceEvents", [])
 
@@ -189,14 +161,12 @@ def probe_capabilities(
         has_python_stacks=has_py,
         has_nccl_events=has_nccl,
         has_cuda_sync_events=has_sync,
-        hta_available=hta_ok,
-        tracelens_available=tl_ok,
     )
     return caps, data
 
 
 def pick_steady_state_step(steps: List[int], requested_step: Optional[int] = None) -> Tuple[Optional[int], int]:
-    """Pick a steady-state step and its 0-based instance index for HTA.
+    """Pick a steady-state step and its 0-based instance index.
 
     Skips step 0/first warmup iteration when multiple steps are present.
     """

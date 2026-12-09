@@ -259,7 +259,7 @@ def _build_occ4d_optimized_trace(path: Path) -> Path:
 
 def test_detects_ragged_loop_sync_and_dataloader(tmp_path: Path) -> None:
     base_file = _build_occ4d_baseline_trace(tmp_path / "occ4d_baseline.json")
-    report = analyze_trace(base_file, use_hta=False)
+    report = analyze_trace(base_file, enable_critical_path=False)
 
     categories = {f.category for f in report.findings}
     assert "RAGGED_LOOP" in categories
@@ -285,7 +285,7 @@ def test_ab_comparison_resolves_bottlenecks(tmp_path: Path) -> None:
         opt_file,
         baseline_label="Occ4D Single Loss",
         candidate_label="Occ4D Ragged Padding",
-        use_hta=False,
+        enable_critical_path=False,
     )
     assert "RAGGED_LOOP" in comp.resolved_categories
     assert "SYNC_DRAIN" in comp.resolved_categories
@@ -349,7 +349,7 @@ def test_detects_cpu_launch_overhead_starvation(tmp_path: Path) -> None:
     trace_file = tmp_path / "small_eager.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     categories = {f.category for f in report.findings}
     assert "LAUNCH_OVERHEAD" in categories
     assert "RAGGED_LOOP" not in categories
@@ -438,7 +438,7 @@ def test_call_site_strips_addresses_and_skips_builtins(tmp_path: Path) -> None:
     trace_file = tmp_path / "builtin_addr_loop.json"
     trace_file.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
 
-    report = analyze_trace(trace_file, use_hta=False)
+    report = analyze_trace(trace_file, enable_critical_path=False)
     ragged = [f for f in report.findings if f.category == "RAGGED_LOOP"]
     assert len(ragged) == 1
     assert ragged[0].evidence["total_op_calls"] == 16
@@ -511,12 +511,12 @@ def test_gpu_wait_detector_surfaces_queued_stream_wait_and_runtime_starvation() 
     assert GpuWaitDetector().detect(ir_rt) == []
 
 
-def test_pure_json_fallback_scales_linearly_on_large_traces() -> None:
-    """Pure-JSON fallback must correlate ops, Python call stacks, and idle gaps in O(E log E)."""
+def test_native_analyzers_scale_linearly_on_large_traces() -> None:
+    """Native op_tree and timeline analyzers must correlate ops, Python stacks, and idle gaps in O(E log E)."""
     import time
 
-    from tracesieve.adapters.fallback_adapter import run_pure_json_fallback
-    from tracesieve.adapters.tracelens_adapter import TraceLensAdapterResult
+    from tracesieve.analyzers.op_tree import build_op_tree
+    from tracesieve.analyzers.timeline import analyze_timeline
 
     n = 8_000
     events = [
@@ -537,27 +537,28 @@ def test_pure_json_fallback_scales_linearly_on_large_traces() -> None:
     events.append({"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 10, "ts": sync_ts + 10.0, "dur": 140.0})
     events.append({"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm_kernel", "pid": 0, "tid": 7, "ts": sync_ts + 250.0, "dur": 50.0, "args": {"correlation": n + 1, "stream": 7}})
 
-    res = TraceLensAdapterResult()
     t0 = time.perf_counter()
-    run_pure_json_fallback(events, res)
+    ot = build_op_tree(events)
+    tl = analyze_timeline(events)
     elapsed = time.perf_counter() - t0
 
-    assert elapsed < 3.0, f"Pure-JSON fallback too slow ({elapsed:.2f}s for {len(events)} events)"
-    assert len(res.op_aggregates) == 1
-    op = res.op_aggregates[0]
+    assert elapsed < 3.0, f"Native analyzers too slow ({elapsed:.2f}s for {len(events)} events)"
+    assert len(ot.op_aggregates) == 1
+    op = ot.op_aggregates[0]
     assert op.op_name == "aten::mm"
     assert op.call_count == n
     assert op.total_kernel_launches == n
     assert "model.py(42): forward" in op.call_site
-    sync_gaps = [g for g in res.idle_gaps if g.sync_call_name == "cudaStreamSynchronize"]
+    sync_gaps = [g for g in tl.idle_gaps if g.sync_call_name == "cudaStreamSynchronize"]
     assert len(sync_gaps) == 1
     assert "train.py(88): log_step" in (sync_gaps[0].call_stack or "")
 
 
 def test_multi_rank_pin_rank_and_straggler_capability_reprobe(tmp_path: Path, monkeypatch) -> None:
-    """Explicit --rank must pin HTA critical path; unpinned straggler switch must re-probe focus rank capabilities."""
+    """Explicit --rank must pin focus/CP rank; unpinned straggler switch must re-probe focus rank capabilities."""
     import tracesieve.engine as engine_mod
-    from tracesieve.adapters.hta_adapter import HTAAdapterResult
+    from tracesieve.analyzers.critical_path import CriticalPathResult
+    from tracesieve.analyzers.distributed import DistributedResult
     from tracesieve.schema import CriticalPathInfo, StragglerInfo
 
     # Rank 0 has NO python_function events; Rank 1 HAS python_function events
@@ -575,48 +576,51 @@ def test_multi_rank_pin_rank_and_straggler_capability_reprobe(tmp_path: Path, mo
     (tmp_path / "rank_0.json").write_text(json.dumps({"traceEvents": r0_events}), encoding="utf-8")
     (tmp_path / "rank_1.json").write_text(json.dumps({"traceEvents": r1_events}), encoding="utf-8")
 
-    observed_pin_flags = []
-
-    def fake_hta(rank_files, primary_rank, capabilities, requested_step=None, annotation=None, pin_rank=False):
-        observed_pin_flags.append(pin_rank)
-        cp_rank = primary_rank if pin_rank else 1
-        return HTAAdapterResult(
-            critical_path=CriticalPathInfo(
-                succeeded=True,
-                rank=cp_rank,
-                cp_intervals=[(1025.0, 1925.0)],
-            ),
+    def fake_dist(rank_files, preloaded_events=None):
+        return DistributedResult(
             straggler_info=StragglerInfo(analyzed=True, potential_straggler_ranks=[1]),
-            cp_correlations={1 if cp_rank == 0 else 2},
         )
 
-    monkeypatch.setattr(engine_mod, "run_hta_analysis", fake_hta)
+    observed_cp_ranks = []
 
-    # 1. Explicit rank=0 pins both HTA and TraceLens to rank 0 (has_python_stacks=False)
-    rep_pinned = engine_mod.analyze_trace(tmp_path, rank=0, use_hta=True)
-    assert observed_pin_flags[-1] is True
+    def fake_cp(events, rank=0, annotation=None, instance_id=0, main_pid=None):
+        observed_cp_ranks.append(rank)
+        return CriticalPathResult(
+            critical_path=CriticalPathInfo(
+                succeeded=True,
+                rank=rank,
+                cp_intervals=[(1025.0, 1925.0)],
+            ),
+            cp_correlations={1 if rank == 0 else 2},
+        )
+
+    monkeypatch.setattr(engine_mod, "analyze_distributed", fake_dist)
+    monkeypatch.setattr(engine_mod, "analyze_critical_path", fake_cp)
+
+    # 1. Explicit rank=0 pins both micro-analysis and CP to rank 0 (has_python_stacks=False)
+    rep_pinned = engine_mod.analyze_trace(tmp_path, rank=0, enable_critical_path=True)
+    assert observed_cp_ranks[-1] == 0
     assert rep_pinned.ir.primary_rank == 0
     assert rep_pinned.ir.capabilities.has_python_stacks is False
     assert rep_pinned.ir.critical_path.rank == 0
 
     # 2. Unpinned rank=None switches to straggler rank 1 and re-probes rank 1 capabilities (has_python_stacks=True)
-    rep_straggler = engine_mod.analyze_trace(tmp_path, rank=None, use_hta=True)
-    assert observed_pin_flags[-1] is False
+    rep_straggler = engine_mod.analyze_trace(tmp_path, rank=None, enable_critical_path=True)
+    assert observed_cp_ranks[-1] == 1
     assert rep_straggler.ir.primary_rank == 1
     assert rep_straggler.ir.capabilities.has_python_stacks is True
     assert rep_straggler.ir.critical_path.rank == 1
 
     # 3. Defensive rank-mismatch guard skips misaligned CP alignment with a warning
-    def fake_hta_mismatch(rank_files, primary_rank, capabilities, requested_step=None, annotation=None, pin_rank=False):
-        return HTAAdapterResult(
+    def fake_cp_mismatch(events, rank=0, annotation=None, instance_id=0, main_pid=None):
+        return CriticalPathResult(
             critical_path=CriticalPathInfo(succeeded=True, rank=1, cp_intervals=[(1025.0, 1925.0)]),
-            straggler_info=StragglerInfo(analyzed=True, potential_straggler_ranks=[1]),
             cp_correlations={2},
         )
 
-    monkeypatch.setattr(engine_mod, "run_hta_analysis", fake_hta_mismatch)
-    rep_guard = engine_mod.analyze_trace(tmp_path, rank=0, use_hta=True)
-    assert any("Skipped HTA critical-path alignment" in w for w in rep_guard.ir.warnings)
+    monkeypatch.setattr(engine_mod, "analyze_critical_path", fake_cp_mismatch)
+    rep_guard = engine_mod.analyze_trace(tmp_path, rank=0, enable_critical_path=True)
+    assert any("Skipped critical-path alignment" in w for w in rep_guard.ir.warnings)
 
 
 def test_discover_trace_files_ignores_non_trace_sidecar_json(tmp_path: Path) -> None:
@@ -639,10 +643,10 @@ def test_discover_trace_files_ignores_non_trace_sidecar_json(tmp_path: Path) -> 
     assert Path(found[1]).name == "rank_1.json.gz"
 
 
-def test_rocm_hip_rccl_and_trailing_idle_in_fallback_and_loader(tmp_path: Path) -> None:
-    """ROCm HIP runtime / RCCL comm kernels and trailing idle gaps must work in loader and fallback."""
-    from tracesieve.adapters.fallback_adapter import run_pure_json_fallback
-    from tracesieve.adapters.tracelens_adapter import TraceLensAdapterResult
+def test_rocm_hip_rccl_and_trailing_idle_in_native_analyzers_and_loader(tmp_path: Path) -> None:
+    """ROCm HIP runtime / RCCL comm kernels and trailing idle gaps must work in loader and native analyzers."""
+    from tracesieve.analyzers.op_tree import build_op_tree
+    from tracesieve.analyzers.timeline import analyze_timeline
     from tracesieve.core.loader import probe_capabilities
 
     events = [
@@ -667,15 +671,14 @@ def test_rocm_hip_rccl_and_trailing_idle_in_fallback_and_loader(tmp_path: Path) 
     assert caps.has_nccl_events is True
     assert caps.has_cuda_sync_events is True
 
-    res = TraceLensAdapterResult()
     # Trailing DataLoader wait extending beyond the last GPU kernel (4140 -> 5200)
-    res.dataloader_intervals = [(4200.0, 5200.0)]
-    run_pure_json_fallback(events, res)
+    tl = analyze_timeline(events, dataloader_intervals=[(4200.0, 5200.0)])
+    ot = build_op_tree(events)
 
-    assert abs(res.step_summary.exposed_comm_us - 800.0) < 1e-3
-    assert any(o.op_name == "aten::mm" and o.total_kernel_launches == 1 for o in res.op_aggregates)
-    sync_names = [g.sync_call_name for g in res.idle_gaps if g.sync_call_name]
+    assert abs(tl.step_summary.exposed_comm_us - 800.0) < 1e-3
+    assert any(o.op_name == "aten::mm" and o.total_kernel_launches == 1 for o in ot.op_aggregates)
+    sync_names = [g.sync_call_name for g in tl.idle_gaps if g.sync_call_name]
     assert "hipMemcpyWithStream" in sync_names
     assert "cudaMemcpyAsync" not in sync_names
     # Trailing gap [4140, 5200] must be captured
-    assert any(g.start_us >= 4139.0 and g.end_us >= 5199.0 for g in res.idle_gaps)
+    assert any(g.start_us >= 4139.0 and g.end_us >= 5199.0 for g in tl.idle_gaps)

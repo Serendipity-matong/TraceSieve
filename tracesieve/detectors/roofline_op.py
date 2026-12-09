@@ -62,7 +62,7 @@ class RooflineOpDetector(BaseDetector):
             # Avoid duplicating ops already merged into SCALAR_COMPUTE_PATH
             if op.op_name in claimed_ops or any(k.kernel_name in claimed_kernels for k in op.kernel_breakdown):
                 continue
-            # Skip non-critical-path ops when HTA Critical Path succeeded and proved they are hidden
+            # Skip non-critical-path ops when Critical Path succeeded and proved they are hidden
             if cp_active and op.cp_gpu_us <= 0 and op.total_gpu_us > 0:
                 continue
             eff_gpu_us = op.cp_gpu_us if (cp_active and op.cp_gpu_us > 0) else op.total_gpu_us

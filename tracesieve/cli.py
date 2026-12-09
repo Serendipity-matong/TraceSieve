@@ -21,8 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("trace_path", help="Path to a .json/.json.gz trace file or multi-rank directory")
     p_analyze.add_argument("--rank", type=int, default=None, help="Explicit rank to focus micro-analysis on")
     p_analyze.add_argument("--step", type=int, default=None, help="Target ProfilerStep ID")
-    p_analyze.add_argument("--annotation", type=str, default=None, help="Custom HTA critical path annotation name")
-    p_analyze.add_argument("--no-hta", action="store_true", help="Disable HTA macro analysis")
+    p_analyze.add_argument("--annotation", type=str, default=None, help="Custom critical path annotation name")
+    p_analyze.add_argument("--no-critical-path", action="store_true", help="Disable step-scoped critical path analysis")
     p_analyze.add_argument(
         "--lang",
         choices=["en", "zh"],
@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("candidate", help="Optimized/candidate trace file or directory")
     p_diff.add_argument("--baseline-label", default="Baseline", help="Label for baseline trace")
     p_diff.add_argument("--candidate-label", default="Optimized", help="Label for candidate trace")
-    p_diff.add_argument("--no-hta", action="store_true", help="Disable HTA macro analysis")
+    p_diff.add_argument("--no-critical-path", action="store_true", help="Disable step-scoped critical path analysis")
     p_diff.add_argument(
         "--lang",
         choices=["en", "zh"],
@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             rank=args.rank,
             step=args.step,
             annotation=args.annotation,
-            use_hta=not args.no_hta,
+            enable_critical_path=not args.no_critical_path,
         )
         md = render_markdown_report(report, lang=args.lang)
         if args.output:
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
             candidate_path=args.candidate,
             baseline_label=args.baseline_label,
             candidate_label=args.candidate_label,
-            use_hta=not args.no_hta,
+            enable_critical_path=not args.no_critical_path,
         )
         md = render_comparison_markdown(comp, lang=args.lang)
         if args.output:

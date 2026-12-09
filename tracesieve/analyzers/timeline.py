@@ -1,7 +1,6 @@
 """Native O(E log E) GPU timeline breakdown and fine-grained idle-gap attribution.
 
-Replaces TraceLens `get_df_gpu_timeline()` + `IdleTimeAnalyser` with a standalone
-sweep-line analyzer that computes:
+Implements a standalone pure-Python sweep-line analyzer that computes:
 1. Exact GPU interval breakdown (`compute`, `exposed_comm`, `overlapped_comm`,
    `memory`, `true_idle`) for both CUDA and ROCm/HIP traces.
 2. Fine-grained idle-gap attribution distinguishing:

@@ -341,14 +341,14 @@ def test_cli_lang_zh_analyze_and_diff(tmp_path: Path) -> None:
     fb.write_text(json.dumps({"traceEvents": events_b}), encoding="utf-8")
 
     out_md = tmp_path / "report_zh.md"
-    rc1 = cli_main(["analyze", str(fa), "--no-hta", "--lang", "zh", "-o", str(out_md)])
+    rc1 = cli_main(["analyze", str(fa), "--no-critical-path", "--lang", "zh", "-o", str(out_md)])
     assert rc1 == 0
     txt = out_md.read_text(encoding="utf-8")
     assert "# TraceSieve 性能诊断报告" in txt
     assert "DataLoader 主线程等待导致 GPU 饿死" in txt
 
     diff_md = tmp_path / "diff_zh.md"
-    rc2 = cli_main(["diff", str(fa), str(fb), "--no-hta", "--lang", "zh", "-o", str(diff_md)])
+    rc2 = cli_main(["diff", str(fa), str(fb), "--no-critical-path", "--lang", "zh", "-o", str(diff_md)])
     assert rc2 == 0
     diff_txt = diff_md.read_text(encoding="utf-8")
     assert "# TraceSieve A/B 性能对比报告" in diff_txt

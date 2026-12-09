@@ -31,8 +31,6 @@ class TraceCapabilities(BaseModel):
     has_python_stacks: bool = False
     has_nccl_events: bool = False
     has_cuda_sync_events: bool = False
-    hta_available: bool = False
-    tracelens_available: bool = False
 
 
 class StepSummary(BaseModel):
@@ -65,7 +63,7 @@ class StepSummary(BaseModel):
 
 
 class CriticalPathInfo(BaseModel):
-    """Summary of HTA Critical Path analysis and timeline intervals."""
+    """Summary of causal Critical Path analysis and timeline intervals."""
 
     succeeded: bool = False
     rank: int = 0
@@ -79,7 +77,7 @@ class CriticalPathInfo(BaseModel):
 
 
 class IdleGapRecord(BaseModel):
-    """Fine-grained GPU idle gap produced by TraceLens IdleTimeAnalyser (or fallback)."""
+    """Fine-grained GPU idle gap produced by the native GPU timeline analyzer."""
 
     gap_id: Optional[int] = None
     start_us: float
@@ -253,7 +251,7 @@ class ComputePathProfile(BaseModel):
 
 
 class UnifiedTraceIR(BaseModel):
-    """Canonical TraceSieve IR fusing HTA and TraceLens views of PyTorch traces."""
+    """Canonical TraceSieve IR fusing macro distributed/CP views and micro op/timeline views."""
 
     source_paths: List[str]
     primary_rank: int = 0
