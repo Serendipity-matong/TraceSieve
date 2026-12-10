@@ -12,6 +12,7 @@ Implements a standalone pure-Python sweep-line analyzer that computes:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -235,6 +236,7 @@ def analyze_timeline(
     if raw_gaps:
         res.idle_gaps = _classify_gaps_sweep(
             raw_gaps,
+            all_gpu_intervals,
             gpu_start_corrs,
             idx.runtime_by_corr,
             sync_events,
@@ -248,6 +250,7 @@ def analyze_timeline(
 
 def _classify_gaps_sweep(
     raw_gaps: List[Tuple[int, float, float]],
+    gpu_busy_intervals: List[Tuple[float, float]],
     gpu_start_corrs: List[Tuple[float, int]],
     runtime_by_corr: Dict[int, Tuple[float, float, str]],
     sync_events: List[RuntimeEvent],
@@ -278,16 +281,17 @@ def _classify_gaps_sweep(
     )
     sorted_gpu_starts = sorted(gpu_start_corrs, key=lambda x: x[0])
     sorted_wait_rt = sorted(wait_rt_events, key=lambda x: x[0])
+    wait_rt_starts = [w[0] for w in sorted_wait_rt]
     sorted_other_rt = sorted(other_rt_events, key=lambda x: x[0])
+    busy_ends = [b[1] for b in gpu_busy_intervals]
 
     active_sync: List[Tuple[float, float, str, Optional[str], str]] = []
     active_py: List[Tuple[float, float, float, str, bool]] = []
     active_ops: List[Tuple[float, float, float, str]] = []
-    active_wait_rt: List[Tuple[float, float, str]] = []
     active_other_rt: List[Tuple[float, float, str]] = []
-    si = pi = ci = gi = wi = ri = 0
+    si = pi = ci = gi = ri = 0
     ns, np, nc = len(sorted_sync), len(sorted_py), len(sorted_ops)
-    ng, nw, nr = len(sorted_gpu_starts), len(sorted_wait_rt), len(sorted_other_rt)
+    ng, nr = len(sorted_gpu_starts), len(sorted_other_rt)
 
     records: List[IdleGapRecord] = []
     for gap_id, start, end in raw_gaps:
@@ -300,7 +304,7 @@ def _classify_gaps_sweep(
         if gi < ng and sorted_gpu_starts[gi][0] <= end + 2.0:
             next_launch = runtime_by_corr.get(sorted_gpu_starts[gi][1])
 
-        while si < ns and sorted_sync[si][0] <= end:
+        while si < ns and sorted_sync[si][0] < end:
             if sorted_sync[si][1] >= start - 50.0:
                 active_sync.append(sorted_sync[si])
             si += 1
@@ -321,13 +325,6 @@ def _classify_gaps_sweep(
         if active_ops:
             active_ops = [op for op in active_ops if op[1] >= start]
 
-        while wi < nw and sorted_wait_rt[wi][0] <= end:
-            if sorted_wait_rt[wi][1] >= start - 200.0:
-                active_wait_rt.append(sorted_wait_rt[wi])
-            wi += 1
-        if active_wait_rt:
-            active_wait_rt = [w for w in active_wait_rt if w[1] >= start - 200.0]
-
         while ri < nr and sorted_other_rt[ri][0] <= end:
             if sorted_other_rt[ri][1] >= start:
                 active_other_rt.append(sorted_other_rt[ri])
@@ -345,12 +342,11 @@ def _classify_gaps_sweep(
             l_ts, l_end, _l_name = next_launch
             submit_latency_us = max(0.0, end - l_end)
             if dur >= 50.0 and submit_latency_us >= 0.50 * dur:
-                # Check for a stream-wait runtime event preceding the launch
+                # Binary-search for a StreamWaitEvent submitted near/before the launch (even if queued >200us ahead)
                 wait_rt_name: Optional[str] = None
-                for wts, _wend, wname in active_wait_rt:
-                    if wts <= l_ts + 50.0:
-                        wait_rt_name = wname
-                        break
+                w_idx = bisect_right(wait_rt_starts, l_ts + 50.0) - 1
+                if w_idx >= 0 and sorted_wait_rt[w_idx][1] >= l_ts - 5_000.0:
+                    wait_rt_name = sorted_wait_rt[w_idx][2]
                 sub_lbl = "queued" if l_ts <= start else "unqueued"
                 records.append(
                     IdleGapRecord(
@@ -370,8 +366,19 @@ def _classify_gaps_sweep(
                 continue
 
         # Case B: Explicit sync drain or timing-gated blocking memcpy
+        # Find the immediately preceding GPU busy interval (if any) to prevent sync bleed across kernels
+        prev_busy_start: Optional[float] = None
+        b_idx = bisect_right(busy_ends, start + 1e-6) - 1
+        if b_idx >= 0 and gpu_busy_intervals[b_idx][1] <= start + 1e-6:
+            prev_busy_start = gpu_busy_intervals[b_idx][0]
+
         matched_sync = None
         for se in active_sync:
+            if se[0] >= end:
+                continue
+            if se[1] <= start and prev_busy_start is not None and prev_busy_start >= se[1]:
+                # An entire GPU busy interval ran after this sync finished -> cannot blame this later gap
+                continue
             if se[2] in _TIMING_GATED_MEMCPY_NAMES:
                 se_dur = se[1] - se[0]
                 ov = max(0.0, min(se[1], end) - max(se[0], start))

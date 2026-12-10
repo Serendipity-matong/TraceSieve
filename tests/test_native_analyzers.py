@@ -314,3 +314,81 @@ def test_batch1_trace_index_op_tree_loader_and_cp_alignment_regressions(tmp_path
     assert ops["aten::mm"].cp_gpu_us == 9900.0
     assert ops["aten::relu"].cp_gpu_us == 0.0
     assert rep.ir.dataloader_cp_us == 0.0
+
+
+def test_batch2_critical_path_timeline_and_distributed_regressions() -> None:
+    """Verify Batch 2 fixes: backward-thread CP, sync jump guard, timeline sync bleed / wait search, distributed skew."""
+    # 1. critical_path: backward thread (tid=99) launches + post-sync short kernel must not hijack sync jump
+    cp_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 0.0, "dur": 10000.0},
+        # Forward GEMM on main thread tid=1: [1000, 3000]
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 990.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "fwd_gemm", "pid": 0, "tid": 7, "ts": 1000.0, "dur": 2000.0, "args": {"correlation": 1, "stream": 7}},
+        # Backward thread tid=99 syncs on fwd_gemm at [2500, 3010]
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 99, "ts": 2500.0, "dur": 510.0},
+        # Tiny post-sync kernel starting AFTER s_end=3010 ([3015, 3025]) — must NOT be jumped onto by sync [2500, 3010]
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 99, "ts": 3012.0, "dur": 2.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "kernel", "name": "post_sync_tiny", "pid": 0, "tid": 8, "ts": 3015.0, "dur": 10.0, "args": {"correlation": 2, "stream": 8}},
+        # Backward thread does CPU work then launches bwd_gemm [6000, 10000]
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 99, "ts": 5990.0, "dur": 10.0, "args": {"correlation": 3}},
+        {"ph": "X", "cat": "kernel", "name": "bwd_gemm", "pid": 0, "tid": 7, "ts": 6000.0, "dur": 4000.0, "args": {"correlation": 3, "stream": 7}},
+    ]
+    cp_res = analyze_critical_path(cp_events, rank=0)
+    assert cp_res.critical_path.succeeded is True
+    # Backward GEMM (corr=3) jumped to tid=99 -> sync [2500, 3010] -> fwd_gemm (corr=1), skipping post_sync_tiny (corr=2)
+    assert 3 in cp_res.cp_correlations
+    assert 1 in cp_res.cp_correlations
+    assert 2 not in cp_res.cp_correlations
+
+    # 2. timeline: >200us ahead StreamWaitEvent preserved + sync cannot bleed across short kernel or zero-overlap end
+    tl_events = [
+        # Kernel 1: [1000, 3000]; host queues StreamWaitEvent + k2 at 1100 (1900us BEFORE gap start 3000!)
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 990.0, "dur": 5.0, "args": {"correlation": 10}},
+        {"ph": "X", "cat": "kernel", "name": "k1", "pid": 0, "tid": 2, "ts": 1000.0, "dur": 2000.0, "args": {"correlation": 10, "stream": 2}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamWaitEvent", "pid": 1, "tid": 1, "ts": 1095.0, "dur": 5.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 1100.0, "dur": 5.0, "args": {"correlation": 11}},
+        # Gap 1: [3000, 5000] waiting on k2 ([5000, 5040])
+        {"ph": "X", "cat": "kernel", "name": "k2", "pid": 0, "tid": 3, "ts": 5000.0, "dur": 40.0, "args": {"correlation": 11, "stream": 3}},
+        # Sync ends at 5070, THEN short kernel k3 runs [5080, 5095], THEN Gap 2 [5095, 5500] (CPU starved)
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 1, "ts": 5050.0, "dur": 20.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 5075.0, "dur": 3.0, "args": {"correlation": 12}},
+        {"ph": "X", "cat": "kernel", "name": "k3", "pid": 0, "tid": 3, "ts": 5080.0, "dur": 15.0, "args": {"correlation": 12, "stream": 3}},
+        # Sync starting exactly at 5500 (zero overlap with Gap 2 [5095, 5500]) must NOT blame Gap 2
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 1, "tid": 1, "ts": 5500.0, "dur": 10.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 5495.0, "dur": 3.0, "args": {"correlation": 13}},
+        {"ph": "X", "cat": "kernel", "name": "k4", "pid": 0, "tid": 3, "ts": 5500.0, "dur": 100.0, "args": {"correlation": 13, "stream": 3}},
+    ]
+    tl = analyze_timeline(tl_events)
+    g_wait = next(g for g in tl.idle_gaps if abs(g.start_us - 3000.0) < 1.0)
+    assert g_wait.label == "UNEXPLAINED_GPU_WAIT"
+    assert g_wait.top_runtime == "cudaStreamWaitEvent"
+    g_cpu = next(g for g in tl.idle_gaps if abs(g.start_us - 5095.0) < 1.0)
+    assert g_cpu.drain_type != "sync_drain"
+    assert g_cpu.sync_call_name is None
+
+    # 3. distributed: CPU-idle straggler caught, high-overlap peer NOT falsely flagged, async leading call aligned
+    preloaded = {}
+    for r in range(4):
+        evs = []
+        t = 100_000.0
+        if r == 0:
+            # Extra leading collective from async profiler start (dur=9000us)
+            evs.append({"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": t - 10_000.0, "dur": 9_000.0})
+        if r == 2:
+            # CPU/DataLoader-stalled straggler: slightly less compute (19ms) + 12ms idle + tiny 2ms comm
+            evs.append({"ph": "X", "cat": "kernel", "name": "gemm", "pid": 0, "tid": 7, "ts": t, "dur": 19_000.0})
+            evs.append({"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": t + 31_000.0, "dur": 2_000.0})
+        elif r == 1:
+            # Healthy peer with HIGH overlap: 20ms compute, 13ms total comm (8ms overlapped + 5ms exposed)
+            evs.append({"ph": "X", "cat": "kernel", "name": "gemm", "pid": 0, "tid": 7, "ts": t, "dur": 20_000.0})
+            evs.append({"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": t + 12_000.0, "dur": 13_000.0})
+        else:
+            # Healthy peers (0, 3): 20ms compute + 13ms exposed comm
+            evs.append({"ph": "X", "cat": "kernel", "name": "gemm", "pid": 0, "tid": 7, "ts": t, "dur": 20_000.0})
+            evs.append({"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": t + 20_000.0, "dur": 13_000.0})
+        preloaded[r] = evs
+
+    dist = analyze_distributed({r: f"r{r}.json" for r in range(4)}, preloaded_events=preloaded)
+    assert dist.straggler_info.potential_straggler_ranks == [2]
+    # Aligned collective skew should be 13000 - 2000 = 11000us (NOT inflated by rank 0's extra 9000us leading call!)
+    assert abs(dist.straggler_info.max_comm_skew_us - 11_000.0) < 1e-3

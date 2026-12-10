@@ -29,14 +29,16 @@ class DistributedResult:
 
 def _summarize_rank_gpu(
     source: TraceSource,
-) -> Tuple[Dict[str, float], Dict[str, List[float]]]:
-    """Single-pass GPU timeline + per-collective kernel duration list for one rank."""
+) -> Tuple[Dict[str, float], Dict[str, List[float]], int]:
+    """Single-pass GPU timeline + per-collective duration list + ProfilerStep count for one rank."""
     comp_iv: List[Tuple[float, float]] = []
     comm_iv: List[Tuple[float, float]] = []
     mem_iv: List[Tuple[float, float]] = []
     comm_durs_by_name: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    step_count = 0
 
     if isinstance(source, TraceIndex):
+        step_count = len(source.capabilities.profiler_steps)
         for g in source.gpu_events:
             if g.dur <= 0:
                 continue
@@ -48,10 +50,15 @@ def _summarize_rank_gpu(
             else:
                 comp_iv.append((g.ts, g.end))
     else:
+        steps_seen = set()
         for ev in source:
             if not isinstance(ev, dict) or ev.get("ph") != "X":
                 continue
-            cat = str(ev.get("cat", "")).lower()
+            cat = str(ev.get("cat") or "").lower()
+            name = str(ev.get("name") or "")
+            if cat in ("user_annotation", "cpu_op") and name.startswith("ProfilerStep#"):
+                steps_seen.add(name)
+                continue
             if cat not in _GPU_CATS:
                 continue
             dur = float(ev.get("dur", 0.0) or 0.0)
@@ -59,7 +66,6 @@ def _summarize_rank_gpu(
                 continue
             ts = float(ev.get("ts", 0.0) or 0.0)
             end = ts + dur
-            name = str(ev.get("name", ""))
             if cat == "kernel" and is_comm_kernel_name(name):
                 comm_iv.append((ts, end))
                 comm_durs_by_name[normalize_frame_name(name)].append((ts, dur))
@@ -67,10 +73,22 @@ def _summarize_rank_gpu(
                 mem_iv.append((ts, end))
             else:
                 comp_iv.append((ts, end))
+        step_count = len(steps_seen)
 
     all_busy = merge_intervals(comp_iv + comm_iv + mem_iv)
     if not all_busy:
-        return {"total_us": 0.0, "compute_us": 0.0, "exposed_comm_us": 0.0, "overlapped_comm_us": 0.0, "idle_us": 0.0, "overlap_pct": 0.0}, {}
+        return (
+            {
+                "total_us": 0.0,
+                "compute_us": 0.0,
+                "exposed_comm_us": 0.0,
+                "overlapped_comm_us": 0.0,
+                "idle_us": 0.0,
+                "overlap_pct": 0.0,
+            },
+            {},
+            step_count,
+        )
 
     comp_m = merge_intervals(comp_iv)
     comm_m = merge_intervals(comm_iv)
@@ -97,7 +115,33 @@ def _summarize_rank_gpu(
             "overlap_pct": round(overlap_pct, 2),
         },
         ordered_durs,
+        step_count,
     )
+
+
+def _align_collective_sequences(rank_lists: List[List[float]]) -> List[List[float]]:
+    """Align per-rank collective sequences when async profiler start/stop adds 1..4 extra calls."""
+    min_calls = min(len(lst) for lst in rank_lists)
+    if min_calls == 0:
+        return []
+    # Reference: shortest sequence (first one if tied)
+    ref = min(rank_lists, key=len)
+    aligned: List[List[float]] = []
+    for lst in rank_lists:
+        slack = len(lst) - min_calls
+        if slack == 0:
+            aligned.append(lst)
+            continue
+        max_off = min(slack, 4)
+        best_off = 0
+        best_err = float("inf")
+        for off in range(max_off + 1):
+            err = sum(abs(lst[off + i] - ref[i]) for i in range(min_calls))
+            if err < best_err:
+                best_err = err
+                best_off = off
+        aligned.append(lst[best_off : best_off + min_calls])
+    return aligned
 
 
 def analyze_distributed(
@@ -112,14 +156,17 @@ def analyze_distributed(
     res.straggler_info.analyzed = True
     pre = preloaded_events or {}
     per_rank_comm_durs: Dict[int, Dict[str, List[float]]] = {}
+    step_counts: List[int] = []
 
     for rank in sorted(rank_files.keys()):
         if rank in pre:
             events = pre[rank]
         else:
             raw = load_raw_trace(rank_files[rank])
-            events = raw.get("traceEvents", [])
-        tb, comm_durs = _summarize_rank_gpu(events)
+            events = raw.get("traceEvents", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        tb, comm_durs, sc = _summarize_rank_gpu(events)
+        if sc > 0:
+            step_counts.append(sc)
         res.temporal_by_rank[rank] = tb
         res.straggler_info.per_rank_step_us[rank] = tb["total_us"]
         if tb["exposed_comm_us"] > 0 or tb["overlapped_comm_us"] > 0:
@@ -128,44 +175,54 @@ def analyze_distributed(
 
     # 1. Straggler detection:
     # A straggler rank either does significantly more compute than peers OR spends
-    # significantly less time waiting inside collectives (arrives late to barriers).
-    comp_vals = [tb["compute_us"] for tb in res.temporal_by_rank.values() if tb["total_us"] > 0]
-    comm_vals = [tb["exposed_comm_us"] for tb in res.temporal_by_rank.values() if tb["total_us"] > 0]
-    if len(comp_vals) >= 2:
-        med_comp = statistics.median(comp_vals)
-        med_comm = statistics.median(comm_vals) if comm_vals else 0.0
+    # significantly less total collective time waiting at barriers while having elevated
+    # non-comm time (compute + CPU/DataLoader idle).
+    active_tbs = [tb for tb in res.temporal_by_rank.values() if tb["total_us"] > 0]
+    if len(active_tbs) >= 2:
+        med_comp = statistics.median(tb["compute_us"] for tb in active_tbs)
+        med_total_comm = statistics.median(tb["exposed_comm_us"] + tb["overlapped_comm_us"] for tb in active_tbs)
+        med_non_comm = statistics.median(tb["compute_us"] + tb["idle_us"] for tb in active_tbs)
         candidates: List[Tuple[float, int]] = []
         for rank, tb in res.temporal_by_rank.items():
             if tb["total_us"] <= 0:
                 continue
             comp_excess = tb["compute_us"] - med_comp
+            total_comm = tb["exposed_comm_us"] + tb["overlapped_comm_us"]
+            non_comm_excess = (tb["compute_us"] + tb["idle_us"]) - med_non_comm
             is_slow_compute = med_comp > 0 and tb["compute_us"] >= med_comp * 1.10 and comp_excess >= 2_000.0
-            is_late_barrier = med_comm >= 5_000.0 and tb["exposed_comm_us"] <= med_comm * 0.70 and comp_excess >= 0.0
+            is_late_barrier = (
+                med_total_comm >= 5_000.0
+                and total_comm <= med_total_comm * 0.70
+                and non_comm_excess >= 2_000.0
+            )
             if is_slow_compute or is_late_barrier:
-                candidates.append((tb["compute_us"], rank))
+                candidates.append((max(non_comm_excess, comp_excess), rank))
         candidates.sort(key=lambda x: -x[0])
         res.straggler_info.potential_straggler_ranks = [r for _, r in candidates]
 
-    # 2. Clock-offset-proof collective skew:
-    # At each aligned collective barrier across ranks, fast ranks wait inside the collective
-    # kernel while the straggler finishes compute, so (max_dur - min_dur) directly measures skew.
+    # 2. Clock-offset-proof collective skew (aligned for async start/stop, normalized per step)
     all_coll_names = set()
     for cmap in per_rank_comm_durs.values():
         all_coll_names.update(cmap.keys())
 
+    step_divisor = max(1, int(statistics.median(step_counts))) if step_counts else 1
     worst_skew_us = 0.0
     worst_name: Optional[str] = None
     for cname in sorted(all_coll_names):
         rank_lists = [cmap[cname] for cmap in per_rank_comm_durs.values() if cname in cmap and cmap[cname]]
         if len(rank_lists) < 2:
             continue
-        min_calls = min(len(lst) for lst in rank_lists)
+        aligned = _align_collective_sequences(rank_lists)
+        if not aligned:
+            continue
+        n_calls = len(aligned[0])
         skew_sum = 0.0
-        for idx in range(min_calls):
-            durs = [lst[idx] for lst in rank_lists]
+        for idx in range(n_calls):
+            durs = [lst[idx] for lst in aligned]
             skew_sum += max(durs) - min(durs)
-        if skew_sum > worst_skew_us:
-            worst_skew_us = skew_sum
+        per_step_skew = skew_sum / step_divisor
+        if per_step_skew > worst_skew_us:
+            worst_skew_us = per_step_skew
             worst_name = cname
 
     res.straggler_info.max_comm_skew_us = worst_skew_us

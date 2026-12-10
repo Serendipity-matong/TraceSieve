@@ -159,28 +159,35 @@ def analyze_critical_path(
     cp.step_annotation = target_ann
     cp.step_instance_id = chosen_idx
 
-    rt_by_corr: Dict[int, Tuple[float, float, str]] = {}
+    rt_by_corr: Dict[int, Tuple[float, float, str, str]] = {}
+    rt_by_corr_prio: Dict[int, int] = {}
     launch_spans_raw: List[Tuple[float, float]] = []
-    sync_calls: List[Tuple[float, float, str]] = []
+    sync_calls: List[Tuple[float, float, str, str]] = []
     dl_spans_raw: List[Tuple[float, float]] = []
 
     for rt in idx.runtime_events:
-        if rt.dur <= 0:
+        if rt.dur < 0:
             continue
         if win_pid and rt.pid != win_pid:
             continue
-        if win_tid and rt.tid != win_tid:
+        if rt.end < win_start - 10_000.0 or rt.ts > win_end:
             continue
-        if rt.end < win_start or rt.ts > win_end:
-            continue
+        in_win = rt.end >= win_start and rt.ts <= win_end
         if rt.corr > 0:
-            rt_by_corr[rt.corr] = (rt.ts, rt.end, rt.name)
+            is_driver = rt.cat == "cuda_driver"
+            is_launch = _is_launch_runtime_name(rt.name)
+            prio = (2 if not is_driver else 0) + (1 if is_launch else 0)
+            if prio >= rt_by_corr_prio.get(rt.corr, -1):
+                rt_by_corr[rt.corr] = (rt.ts, rt.end, rt.name, rt.tid)
+                rt_by_corr_prio[rt.corr] = prio
+        if not in_win or rt.dur <= 0:
+            continue
         if _is_launch_runtime_name(rt.name):
             launch_spans_raw.append((max(win_start, rt.ts), min(win_end, rt.end)))
         if rt.name in SYNC_CALL_NAMES:
             if rt.name in _TIMING_GATED_MEMCPY_NAMES and rt.dur < 50.0:
                 continue
-            sync_calls.append((max(win_start, rt.ts), min(win_end, rt.end), rt.name))
+            sync_calls.append((max(win_start, rt.ts), min(win_end, rt.end), rt.name, rt.tid))
 
     for sp in idx.host_spans:
         if sp.dur <= 0 or sp.cat not in ("user_annotation", "dataloader_timing"):
@@ -243,7 +250,7 @@ def analyze_critical_path(
     dl_cp_us = 0.0
 
     # Backward causal walk from sink_end -> win_start
-    # State is either ("gpu", gpu_event) or ("cpu", cursor_ts)
+    # State is either ("gpu", gpu_event) or ("cpu", cursor_ts, cursor_tid)
     if last_gpu is not None and last_gpu.end >= win_end - 5.0:
         mode = "gpu"
         cur_gpu: Optional[_GpuEv] = last_gpu
@@ -252,8 +259,10 @@ def analyze_critical_path(
         mode = "cpu"
         cur_gpu = None
         cur_cpu_ts = sink_end
+    cur_cpu_tid: str = win_tid
 
     visited_gpu: Set[int] = set()
+    visited_sync: Set[int] = set()
     max_steps = len(win_gpu) + len(sync_calls) + 64
 
     for _ in range(max_steps):
@@ -334,6 +343,7 @@ def analyze_critical_path(
                     cp_intervals.append((launch_end, cur_gpu.ts))
                 mode = "cpu"
                 cur_cpu_ts = min(launch_end, cur_gpu.ts)
+                cur_cpu_tid = rt[3] or win_tid
                 cur_gpu = None
                 continue
 
@@ -350,22 +360,36 @@ def analyze_critical_path(
             s_idx = bisect_right(sync_ends, cur_cpu_ts + 2.0) - 1
             jumped_to_gpu = False
             while s_idx >= 0:
-                s_ts, s_end, _s_name = sync_calls[s_idx]
+                if s_idx in visited_sync:
+                    s_idx -= 1
+                    continue
+                s_ts, s_end, _s_name, s_tid = sync_calls[s_idx]
                 if s_end <= win_start:
                     break
-                # Check if a GPU kernel finished during [s_ts, s_end + 50us] (the GPU work this sync waited on)
-                g_idx = bisect_right(gpu_end_keys, s_end + 50.0) - 1
+                if cur_cpu_tid and s_tid and s_tid != cur_cpu_tid:
+                    s_idx -= 1
+                    continue
+                # Check if a GPU kernel started before s_end and finished during [s_ts, min(cur_cpu_ts, s_end + 50us)]
+                max_cand_end = min(cur_cpu_ts, s_end + 50.0)
+                g_idx = bisect_right(gpu_end_keys, max_cand_end) - 1
                 waited_gpu: Optional[_GpuEv] = None
+                skew_fallback: Optional[_GpuEv] = None
                 while g_idx >= 0:
                     cand = gpu_by_end[g_idx]
                     if cand.end < s_ts:
                         break
-                    if cand.idx not in visited_gpu and cand.end <= cur_cpu_ts + 50.0:
-                        waited_gpu = cand
-                        break
+                    if cand.idx not in visited_gpu and cand.ts < s_end and cand.end <= cur_cpu_ts:
+                        if cand.end <= s_end:
+                            waited_gpu = cand
+                            break
+                        if skew_fallback is None:
+                            skew_fallback = cand
                     g_idx -= 1
+                if waited_gpu is None:
+                    waited_gpu = skew_fallback
 
                 if waited_gpu is not None:
+                    visited_sync.add(s_idx)
                     # Attribute CPU time after the waited GPU kernel back to cur_cpu_ts
                     if cur_cpu_ts > waited_gpu.end:
                         dl_cp_us += _classify_cpu_span(
