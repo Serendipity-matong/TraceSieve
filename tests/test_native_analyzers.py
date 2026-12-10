@@ -392,3 +392,62 @@ def test_batch2_critical_path_timeline_and_distributed_regressions() -> None:
     assert dist.straggler_info.potential_straggler_ranks == [2]
     # Aligned collective skew should be 13000 - 2000 = 11000us (NOT inflated by rank 0's extra 9000us leading call!)
     assert abs(dist.straggler_info.max_comm_skew_us - 11_000.0) < 1e-3
+
+
+def test_batch3_compute_path_checkpoint_and_dataloader_regressions() -> None:
+    """Verify Batch 3 fixes: dense implicit_gemm, CUDA Graph replay, ext_id bwd, async ckpt, worker batch dedup."""
+    from tracesieve.analyzers.checkpoint import extract_checkpoint_profile
+    from tracesieve.analyzers.compute_path import extract_compute_path_profile
+    from tracesieve.analyzers.dataloader import extract_dataloader_profile
+
+    # 1. compute_path: dense implicit_gemm -> conv/cudnn (not spconv), skip comm/bn, skip graphlaunch, preserve ext_id bwd
+    cp_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 0.0, "dur": 5000.0},
+        # Dense cuDNN implicit_gemm conv kernel -> MUST be conv/cudnn, NOT spconv
+        {"ph": "X", "cat": "kernel", "name": "sm80_xmma_fprop_implicit_gemm_indexed_tf32", "pid": 0, "tid": 7, "ts": 100.0, "dur": 300.0, "args": {"stream": 7}},
+        # Non-conv cuDNN BatchNorm + NCCL comm -> must NOT pollute conv
+        {"ph": "X", "cat": "kernel", "name": "cudnn_bn_fw_inf_1C11_kernel", "pid": 0, "tid": 7, "ts": 410.0, "dur": 200.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce_Sum_bf16", "pid": 0, "tid": 8, "ts": 410.0, "dur": 400.0, "args": {"stream": 8}},
+        # CUDA Graph replay inside a conv2d python wrapper -> graphlaunch must NOT turn replayed gemm into conv
+        {"ph": "X", "cat": "python_function", "name": "conv2d_graph_replay", "pid": 1, "tid": 1, "ts": 800.0, "dur": 100.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaGraphLaunch", "pid": 1, "tid": 1, "ts": 810.0, "dur": 20.0, "args": {"correlation": 50}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm_kernel", "pid": 0, "tid": 7, "ts": 850.0, "dur": 500.0, "args": {"correlation": 50, "stream": 7}},
+        # External-id fallback under AddmmBackward0 -> aten::mm must inherit backward direction
+        {"ph": "X", "cat": "cpu_op", "name": "autograd::engine::evaluate_function: AddmmBackward0", "pid": 1, "tid": 2, "ts": 1500.0, "dur": 200.0},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 2, "ts": 1510.0, "dur": 100.0, "args": {"External id": 77}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_sgemm_32x32_tn", "pid": 0, "tid": 7, "ts": 1600.0, "dur": 600.0, "args": {"External id": 77, "stream": 7}},
+    ]
+    prof = extract_compute_path_profile(cp_events)
+    fams = {f.family: f for f in prof.families}
+    assert "spconv" not in fams
+    assert "conv" in fams and abs(fams["conv"].total_family_gpu_us - 300.0) < 1e-3
+    assert "gemm" in fams
+    assert fams["gemm"].backward is not None
+    assert abs(fams["gemm"].backward.scalar_simt_total_us - 600.0) < 1e-3
+
+    # 2. checkpoint: async background thread ignored; skewed overlapping spans on main_tid merged into 1 save
+    ckpt_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 100, "tid": 100, "ts": 0.0, "dur": 500_000.0},
+        # Async background thread tid=999 saving checkpoint -> must be ignored!
+        {"ph": "X", "cat": "python_function", "name": "torch/serialization.py(618): save", "pid": 100, "tid": 999, "ts": 10_000.0, "dur": 200_000.0},
+        # Main thread tid=100 has two slightly skewed overlapping save spans -> must merge to 1 save (dur=50_020)
+        {"ph": "X", "cat": "python_function", "name": "checkpoint_hook.py(285): _save_checkpoint", "pid": 100, "tid": 100, "ts": 300_000.0, "dur": 50_000.0},
+        {"ph": "X", "cat": "python_function", "name": "torch/serialization.py(618): save", "pid": 100, "tid": 100, "ts": 300_030.0, "dur": 49_990.0},
+    ]
+    ckpt = extract_checkpoint_profile(ckpt_events)
+    assert ckpt.save_count == 1
+    assert abs(ckpt.total_save_us - 50_020.0) < 1e-3
+
+    # 3. dataloader: worker batched + unbatched + py_fn fetch dedups to 1 batch; main collate doesn't leak
+    dl_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 10, "tid": 10, "ts": 0.0, "dur": 100_000.0},
+        {"ph": "X", "cat": "python_function", "name": "default_collate", "pid": 10, "tid": 10, "ts": 5_000.0, "dur": 10_000.0},
+        # Worker pid=20 emits batched + unbatched overlapping fetch + python_function worker_fetch
+        {"ph": "X", "cat": "dataloader_timing", "name": "worker fetch/batch 1", "pid": 20, "tid": 20, "ts": 1_000.0, "dur": 40_000.0},
+        {"ph": "X", "cat": "user_annotation", "name": "worker_fetch", "pid": 20, "tid": 20, "ts": 1_000.5, "dur": 39_999.0},
+        {"ph": "X", "cat": "python_function", "name": "worker_fetch", "pid": 20, "tid": 20, "ts": 1_000.0, "dur": 40_000.0},
+    ]
+    dl_prof, _ = extract_dataloader_profile(dl_events)
+    assert dl_prof.worker_batch_count == 1
+    assert dl_prof.worker_pids == ["20"]
+    assert dl_prof.collate_total_us == 0.0

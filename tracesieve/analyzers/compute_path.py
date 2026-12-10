@@ -34,6 +34,21 @@ def _is_backward_name(name: str) -> bool:
     return any(m in low for m in _BWD_MARKERS)
 
 
+_NON_CONV_CUDNN_TOKENS = (
+    "bn_",
+    "batch_norm",
+    "batchnorm",
+    "pooling",
+    "rnn",
+    "lstm",
+    "gru",
+    "softmax",
+    "sdpa",
+    "fmha",
+    "layernorm",
+)
+
+
 def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, str]]:
     """Map any compute CPU op / GPU kernel to a canonical (family, backend) pair shared by forward & backward."""
     olow = op_name.lower()
@@ -47,7 +62,6 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
             "submconv",
             "indiceconv",
             "indice_conv",
-            "implicit_gemm",
             "cumm::conv",
             "cumm::gemm",
         )
@@ -57,8 +71,13 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
         t in olow for t in ("scaled_dot_product_attention", "flash_attention", "efficient_attention", "sdpa")
     ) or any(t in klow for t in ("flash_fwd", "flash_bwd", "fmha")):
         return ("attention", "sdpa")
-    if any(t in olow for t in ("convolution", "conv1d", "conv2d", "conv3d", "cudnn_conv", "miopen_conv")) or any(
-        t in klow for t in ("cudnn", "convolve_", "winograd", "dgrad", "wgrad", "fprop")
+    is_non_conv_cudnn = any(t in klow for t in _NON_CONV_CUDNN_TOKENS)
+    if any(t in olow for t in ("convolution", "conv1d", "conv2d", "conv3d", "cudnn_conv", "miopen_conv")) or (
+        not is_non_conv_cudnn
+        and any(
+            t in klow
+            for t in ("scudnn", "cudnn_conv", "convolve_", "winograd", "dgrad", "wgrad", "fprop", "implicit_gemm")
+        )
     ):
         return ("conv", "cudnn")
     if any(
@@ -107,20 +126,24 @@ def extract_compute_path_profile(
     gpu_kernels = [
         (g.name, g.dur, g.corr, g.ext_id)
         for g in idx.gpu_events
-        if g.cat == "kernel" and g.dur > 0
+        if g.cat == "kernel" and g.dur > 0 and not g.is_comm
     ]
     if not gpu_kernels:
         return ComputePathProfile()
 
-    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool]]] = defaultdict(list)
+    # Scope tuple: (ts, end, name, is_bwd, is_cpu_op, ext_id)
+    scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool, int]]] = defaultdict(list)
     launches_by_tid: Dict[Tuple[str, str], List[Tuple[float, int]]] = defaultdict(list)
-    ext_id_context: Dict[int, Tuple[str, str]] = {}
+    ext_id_context: Dict[int, Tuple[str, str, bool]] = {}  # ext_id -> (op_name, direction, is_compute_family)
     compute_cpu_ops: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
 
     for rt in idx.runtime_events:
         if rt.dur <= 0 or rt.corr <= 0:
             continue
         if resolved_main is not None and rt.pid and rt.pid != resolved_main:
+            continue
+        # Skip CUDA/HIP graph replay launches so replayed kernels fall back to kernel-name classification
+        if "graphlaunch" in rt.name.lower():
             continue
         launches_by_tid[(rt.pid, rt.tid)].append((rt.ts, rt.corr))
 
@@ -130,16 +153,14 @@ def extract_compute_path_profile(
         if resolved_main is not None and op.pid and op.pid != resolved_main:
             continue
         is_bwd = _is_backward_name(op.name)
-        scopes_by_tid[(op.pid, op.tid)].append((op.ts, op.end, op.name, is_bwd, True))
-        if op.ext_id > 0:
-            ext_id_context[op.ext_id] = (op.name, "backward" if is_bwd else "forward")
+        scopes_by_tid[(op.pid, op.tid)].append((op.ts, op.end, op.name, is_bwd, True, op.ext_id))
 
     for sp in idx.host_spans:
         if sp.dur <= 0 or sp.cat not in ("user_annotation", "python_function"):
             continue
         if resolved_main is not None and sp.pid and sp.pid != resolved_main:
             continue
-        scopes_by_tid[(sp.pid, sp.tid)].append((sp.ts, sp.end, sp.name, _is_backward_name(sp.name), False))
+        scopes_by_tid[(sp.pid, sp.tid)].append((sp.ts, sp.end, sp.name, _is_backward_name(sp.name), False, -1))
 
     corr_context: Dict[int, Tuple[str, str]] = {}
     for key, launches in launches_by_tid.items():
@@ -149,7 +170,7 @@ def extract_compute_path_profile(
         scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
         launches.sort(key=lambda x: x[0])
 
-        active: List[Tuple[float, float, str, bool, bool]] = []
+        active: List[Tuple[float, float, str, bool, bool, int]] = []
         si = 0
         ns = len(scopes)
         for rts, corr in launches:
@@ -165,33 +186,43 @@ def extract_compute_path_profile(
 
             has_bwd = any(sc[3] for sc in active)
             cpu_ops_active = [sc[2] for sc in active if sc[4]]
+            if not cpu_ops_active:
+                # Never assign arbitrary python_function/user_annotation wrapper names as chosen_op
+                continue
             chosen_op = ""
             for cand in reversed(cpu_ops_active):
                 if _classify_compute_family(cand, "") is not None:
                     chosen_op = cand
                     break
             if not chosen_op:
-                chosen_op = cpu_ops_active[-1] if cpu_ops_active else active[-1][2]
+                chosen_op = cpu_ops_active[-1]
             direction = "backward" if has_bwd else "forward"
             corr_context[corr] = (chosen_op, direction)
 
     for key, scopes in scopes_by_tid.items():
         scopes.sort(key=lambda x: (x[0], -(x[1] - x[0])))
         active_bwd_end = -1.0
-        for s, e, name, is_bwd, is_cpu_op in scopes:
+        for s, e, name, is_bwd, is_cpu_op, ext_id in scopes:
             if is_bwd and e > active_bwd_end:
                 active_bwd_end = e
             if is_cpu_op:
                 fam_info = _classify_compute_family(name, "")
+                d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
                 if fam_info is not None:
-                    d = "backward" if (is_bwd or s <= active_bwd_end) else "forward"
                     compute_cpu_ops[(fam_info[0], d)].append((s, e))
+                if ext_id > 0:
+                    is_comp = fam_info is not None
+                    prev = ext_id_context.get(ext_id)
+                    if prev is None or (is_comp and not prev[2]) or (is_comp == prev[2] and d == "backward" and prev[1] != "backward"):
+                        ext_id_context[ext_id] = (name, d, is_comp)
 
     fam_buckets: Dict[str, Dict[str, Any]] = {}
     for kname, kdur, corr, ext_id in gpu_kernels:
         ctx = corr_context.get(corr) if corr > 0 else None
         if ctx is None and ext_id > 0:
-            ctx = ext_id_context.get(ext_id)
+            ext_ctx = ext_id_context.get(ext_id)
+            if ext_ctx is not None:
+                ctx = (ext_ctx[0], ext_ctx[1])
 
         op_name = ctx[0] if ctx else ""
         fam_info = _classify_compute_family(op_name, kname)

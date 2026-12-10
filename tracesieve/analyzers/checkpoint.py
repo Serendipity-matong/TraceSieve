@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import re
 import statistics
 from typing import Any, Dict, List, Optional, Tuple
@@ -63,9 +64,32 @@ def extract_checkpoint_profile(
     source: TraceSource,
     main_pid: Optional[str] = None,
 ) -> CheckpointProfile:
-    """Detect synchronous model checkpoint save spans on the training main process."""
+    """Detect synchronous model checkpoint save spans on the training main thread."""
     idx = ensure_trace_index(source)
     resolved_main = main_pid or idx.main_pid
+    # Identify the primary training thread (tid owning ProfilerStep# or most runtime launches)
+    step_tid_votes: Dict[str, int] = defaultdict(int)
+    rt_tid_votes: Dict[str, int] = defaultdict(int)
+    for sp in idx.host_spans:
+        if sp.dur > 0 and sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep#"):
+            if resolved_main is None or not sp.pid or sp.pid == resolved_main:
+                if sp.tid:
+                    step_tid_votes[sp.tid] += 1
+    for op in idx.cpu_ops:
+        if op.dur > 0 and op.name.startswith("ProfilerStep#"):
+            if resolved_main is None or not op.pid or op.pid == resolved_main:
+                if op.tid:
+                    step_tid_votes[op.tid] += 1
+    for rt in idx.runtime_events:
+        if rt.dur >= 0 and (resolved_main is None or not rt.pid or rt.pid == resolved_main):
+            if rt.tid:
+                rt_tid_votes[rt.tid] += 1
+    main_tid: Optional[str] = None
+    if step_tid_votes:
+        main_tid = max(step_tid_votes.items(), key=lambda x: x[1])[0]
+    elif rt_tid_votes:
+        main_tid = max(rt_tid_votes.items(), key=lambda x: x[1])[0]
+
     candidates: List[Tuple[float, float, str]] = []
     step_spans: List[Tuple[int, float, float]] = []
     gpu_d2h_spans: List[Tuple[float, float]] = []
@@ -88,6 +112,8 @@ def extract_checkpoint_profile(
             m = _PROFILER_STEP_RE.match(sp.name)
             if m:
                 step_spans.append((int(m.group(1)), sp.ts, sp.end))
+        if main_tid is not None and sp.tid and sp.tid != main_tid:
+            continue
         if sp.dur >= 5_000.0 and _is_checkpoint_save_name(sp.name):
             candidates.append((sp.ts, sp.end, normalize_frame_name(sp.name)))
         if _is_io_write_op(sp.name):
@@ -102,6 +128,8 @@ def extract_checkpoint_profile(
             m = _PROFILER_STEP_RE.match(op.name)
             if m:
                 step_spans.append((int(m.group(1)), op.ts, op.end))
+        if main_tid is not None and op.tid and op.tid != main_tid:
+            continue
         if op.dur >= 5_000.0 and _is_checkpoint_save_name(op.name):
             candidates.append((op.ts, op.end, normalize_frame_name(op.name)))
         if _is_io_write_op(op.name):
@@ -114,18 +142,25 @@ def extract_checkpoint_profile(
             continue
         if resolved_main is not None and rt.pid and rt.pid != resolved_main:
             continue
+        if main_tid is not None and rt.tid and rt.tid != main_tid:
+            continue
         if "memcpy" in rt.name.lower():
             cpu_d2h_spans.append((rt.ts, rt.end))
 
     if not candidates:
         return CheckpointProfile()
 
+    # Merge overlapping or slightly skewed candidate save spans (keeping the longest span's call_site)
     candidates.sort(key=lambda x: (x[0], -(x[1] - x[0])))
     outer_saves: List[Tuple[float, float, str]] = []
     for s, e, cname in candidates:
-        if outer_saves and s >= outer_saves[-1][0] and e <= outer_saves[-1][1]:
-            continue
-        outer_saves.append((s, e, cname))
+        if outer_saves and s <= outer_saves[-1][1] + 50.0:
+            prev_s, prev_e, prev_name = outer_saves[-1]
+            new_e = max(prev_e, e)
+            chosen_name = prev_name if (prev_e - prev_s) >= (e - s) else cname
+            outer_saves[-1] = (prev_s, new_e, chosen_name)
+        else:
+            outer_saves.append((s, e, cname))
 
     step_by_id: Dict[int, Tuple[float, float]] = {}
     for sid, s, e in step_spans:

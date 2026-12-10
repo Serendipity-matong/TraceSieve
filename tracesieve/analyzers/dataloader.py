@@ -150,13 +150,17 @@ def _compute_batch_self_time_and_chain(
                 stack.pop()
             if stack:
                 p_idx = stack[-1]
+                ps, pe, _ = evs[p_idx]
                 parents[i] = p_idx
-                direct_children[p_idx].append((s, e))
+                cs, ce = max(ps, s), min(pe, e)
+                if ce > cs:
+                    direct_children[p_idx].append((cs, ce))
                 is_non_data_io[i] = is_non_data_io[p_idx] or _is_non_data_io_frame(name)
             else:
                 is_non_data_io[i] = _is_non_data_io_frame(name)
             stack.append(i)
 
+        per_name_spans: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
         for i, (s, e, name) in enumerate(evs):
             if is_non_data_io[i]:
                 continue
@@ -172,7 +176,7 @@ def _compute_batch_self_time_and_chain(
             if _is_worker_boilerplate(name) or _is_worker_fetch_name(name):
                 continue
 
-            incl_totals[name] += dur
+            per_name_spans[name].append((s, e))
             self_totals[name] += self_us
 
             if (
@@ -194,6 +198,9 @@ def _compute_batch_self_time_and_chain(
                             chain_rev.append(p_name)
                     cur_p = parents[cur_p]
                 best_chain_by_op[name] = (self_us, list(reversed(chain_rev)))
+
+        for op_name, spans in per_name_spans.items():
+            incl_totals[op_name] += sum(ce - cs for cs, ce in merge_intervals(spans))
 
     io_read_us = sum(e - s for s, e in merge_intervals(io_read_spans))
 
@@ -237,7 +244,12 @@ def extract_dataloader_profile(
     per_pid_inner_events: Dict[str, List[Tuple[str, float, float, str]]] = defaultdict(list)
 
     def _visit_host_event(pid: str, tid: str, ts: float, end: float, cat: str, name: str) -> None:
+        is_main_pid = resolved_main is None or not pid or pid == resolved_main
+        is_worker_pid = resolved_main is None or pid != resolved_main
+
         if cat in DL_TIMING_CATS and is_main_dataloader_wait_name(name):
+            if not is_main_pid:
+                return
             low = name.lower()
             is_explicit_main = "main dataloader wait" in low or "main_dataloader_wait" in low
             if is_explicit_main:
@@ -249,12 +261,12 @@ def extract_dataloader_profile(
                 else:
                     main_explicit_unbatched.append((ts, end))
                 return
-            if resolved_main is None or not pid or pid == resolved_main:
-                main_fallback_next.append((ts, end))
-                return
+            main_fallback_next.append((ts, end))
+            return
 
-        if _is_worker_fetch_name(name):
-            worker_pids_set.add(pid)
+        if cat in DL_TIMING_CATS and _is_worker_fetch_name(name):
+            if is_worker_pid and pid:
+                worker_pids_set.add(pid)
             batch_id = _parse_batch_id(name)
             if batch_id is not None:
                 key = (pid, batch_id)
@@ -265,19 +277,20 @@ def extract_dataloader_profile(
                 worker_fetches_unbatched.append((pid, tid, ts, end))
             return
 
-        is_worker_pid = resolved_main is None or pid != resolved_main
         if _is_get_data_info_name(name):
             if is_worker_pid:
-                worker_pids_set.add(pid)
-            worker_get_data_info[pid].append((ts, end, tid))
-            per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
+                if pid:
+                    worker_pids_set.add(pid)
+                worker_get_data_info[pid].append((ts, end, tid))
+                per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
             return
 
         if _is_collate_name(name):
             if is_worker_pid:
-                worker_pids_set.add(pid)
-            worker_collate[pid].append((ts, end))
-            per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
+                if pid:
+                    worker_pids_set.add(pid)
+                worker_collate[pid].append((ts, end))
+                per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
             return
 
         if is_worker_pid:
@@ -313,14 +326,22 @@ def extract_dataloader_profile(
     profile.main_wait_us = sum(e - s for s, e in merged_main)
 
     worker_batch_specs: List[Tuple[str, Optional[str], Optional[int], float, float]] = []
+    batched_spans_by_pid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
     for (pid, bid), (s, e, fetch_tid) in worker_fetches_by_batch.items():
         worker_batch_specs.append((pid, fetch_tid, bid, s, e))
+        batched_spans_by_pid[pid].append((s, e))
     if worker_fetches_unbatched:
         by_pid_tid: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
         for pid, fetch_tid, s, e in worker_fetches_unbatched:
             by_pid_tid[(pid, fetch_tid)].append((s, e))
         for (pid, fetch_tid), spans in by_pid_tid.items():
+            existing = batched_spans_by_pid.get(pid, [])
             for s, e in keep_outermost_intervals(spans):
+                if any(
+                    (bs <= s + 1.0 and be >= e - 1.0) or (s <= bs + 1.0 and e >= be - 1.0)
+                    for bs, be in existing
+                ):
+                    continue
                 worker_batch_specs.append((pid, fetch_tid, None, s, e))
 
     global_self_totals: Dict[str, float] = defaultdict(float)
