@@ -17,8 +17,8 @@ class StragglerCommDetector(BaseDetector):
         exposed_comm_us = ir.step_summary.exposed_comm_us
         s = ir.straggler_info
 
-        # 1. Exposed communication / low overlap
-        if total_us > 0 and (exposed_comm_us / total_us) >= 0.10:
+        # 1. Exposed communication / low overlap (require >= 10% share AND >= 0.5ms absolute floor)
+        if total_us > 0 and (exposed_comm_us / total_us) >= 0.10 and exposed_comm_us >= 500.0:
             est_gain_ms = (0.50 * exposed_comm_us) / 1000.0
             overlap_pct = s.comm_comp_overlap_pct_by_rank.get(ir.primary_rank)
             top_comm = s.top_comm_kernels[0] if s.top_comm_kernels else None
@@ -78,6 +78,10 @@ class StragglerCommDetector(BaseDetector):
                     "Inspect NCCL topology (NVLink vs PCIe/RDMA) and verify collective message sizes aren't fragmented into tiny all-reduces.",
                 ]
 
+            cp_comm_backed = (
+                ir.critical_path.succeeded
+                and ir.critical_path.bound_breakdown_pct.get("gpu_communication", 0.0) > 0.0
+            )
             findings.append(
                 Finding(
                     id="STRAGGLER_COMM_1",
@@ -85,7 +89,7 @@ class StragglerCommDetector(BaseDetector):
                     title=f"High exposed communication ({exposed_comm_us/1000:.2f}ms, {exposed_comm_us/total_us*100:.1f}% of step)",
                     severity=classify_severity(est_gain_ms, ir.step_summary.total_time_ms),
                     estimated_step_gain_ms=round(est_gain_ms, 2),
-                    critical_path_backed=ir.critical_path.succeeded,
+                    critical_path_backed=cp_comm_backed,
                     summary=(
                         f"Exposed (non-overlapped) collective communication consumes {exposed_comm_us/1000:.2f}ms "
                         f"({exposed_comm_us/total_us*100:.1f}% of total window)"
@@ -97,7 +101,7 @@ class StragglerCommDetector(BaseDetector):
                     recommendations=recs,
                 )
             )
-        elif s.analyzed and s.potential_straggler_ranks and s.max_comm_skew_us >= 2000.0:
+        if s.analyzed and s.potential_straggler_ranks and s.max_comm_skew_us >= 2000.0:
             est_gain_ms = (0.70 * s.max_comm_skew_us) / 1000.0
             findings.append(
                 Finding(

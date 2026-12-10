@@ -324,6 +324,7 @@ def extract_dataloader_profile(
         profile.main_wait_batch_ids = []
 
     profile.main_wait_us = sum(e - s for s, e in merged_main)
+    profile.main_wait_spans = list(merged_main)
 
     worker_batch_specs: List[Tuple[str, Optional[str], Optional[int], float, float]] = []
     batched_spans_by_pid: Dict[str, List[Tuple[float, float]]] = defaultdict(list)

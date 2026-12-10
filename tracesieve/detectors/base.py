@@ -19,13 +19,13 @@ class BaseDetector(ABC):
 
 
 def classify_severity(gain_ms: float, total_ms: float) -> Severity:
-    """Assign P0/P1/P2 severity based on share of step time."""
+    """Assign P0/P1/P2 severity based on share of step time (with share-gated absolute floors)."""
     if total_ms <= 0:
         return Severity.P2
     ratio = gain_ms / total_ms
-    if ratio >= 0.15 or gain_ms >= 20.0:
+    if ratio >= 0.15 or (gain_ms >= 20.0 and ratio >= 0.03):
         return Severity.P0
-    if ratio >= 0.05 or gain_ms >= 5.0:
+    if ratio >= 0.05 or (gain_ms >= 5.0 and ratio >= 0.01):
         return Severity.P1
     return Severity.P2
 
@@ -48,6 +48,7 @@ def filter_non_sync_idle_gaps(
     Returns `(gaps, total_gap_us, cp_gap_us, effective_us, cp_backed)`.
     """
     ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
+    dl_spans = ir.dataloader_profile.main_wait_spans
     matched: List[IdleGapRecord] = []
     for g in ir.idle_gaps:
         if g.drain_type == "sync_drain" or g.sync_call_name is not None:
@@ -55,6 +56,8 @@ def filter_non_sync_idle_gaps(
         if g.label not in labels:
             continue
         if "dataloader" in (g.covering_cpu_op or "").lower() or "dataloader" in (g.call_stack or "").lower():
+            continue
+        if overlaps_any_span(g.start_us, g.end_us, dl_spans):
             continue
         if overlaps_any_span(g.start_us, g.end_us, ckpt_spans):
             continue

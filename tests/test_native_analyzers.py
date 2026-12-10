@@ -451,3 +451,130 @@ def test_batch3_compute_path_checkpoint_and_dataloader_regressions() -> None:
     assert dl_prof.worker_batch_count == 1
     assert dl_prof.worker_pids == ["20"]
     assert dl_prof.collate_total_us == 0.0
+
+
+def test_batch4_detector_thresholds_dedup_and_multistep_cp_regressions() -> None:
+    """Verify Batch 4 fixes: severity share gating, geometric DL exclusion, Roofline/Comm dedup, multi-step CP."""
+    from tracesieve.detectors.base import classify_severity, filter_non_sync_idle_gaps
+    from tracesieve.detectors.dataloader import DataLoaderStarvationDetector
+    from tracesieve.detectors.roofline_op import RooflineOpDetector
+    from tracesieve.detectors.straggler_comm import StragglerCommDetector
+    from tracesieve.schema import (
+        ComputeDirectionProfile,
+        ComputeFamilyProfile,
+        ComputePathProfile,
+        CriticalPathInfo,
+        DataLoaderProfile,
+        IdleGapRecord,
+        KernelMatchStat,
+        OpAggregateRecord,
+        Severity,
+        StepSummary,
+        StragglerInfo,
+        UnifiedTraceIR,
+    )
+
+    # 1. Long-window severity gating: 25ms on 10,000ms (0.25%) must NOT be P0
+    assert classify_severity(25.0, 10_000.0) == Severity.P2
+    assert classify_severity(25.0, 500.0) == Severity.P0
+
+    # 2. Geometric DataLoader wait span exclusion (even when call_stack has no 'dataloader' substring)
+    ir_dl = UnifiedTraceIR(
+        source_paths=["t.json"],
+        step_summary=StepSummary(total_time_us=100_000.0, true_idle_us=40_000.0),
+        critical_path=CriticalPathInfo(succeeded=True, total_cp_duration_us=100_000.0),
+        dataloader_profile=DataLoaderProfile(main_wait_us=30_000.0, main_gpu_idle_us=10_000.0, main_wait_spans=[(1000.0, 31_000.0)]),
+        dataloader_wait_us=30_000.0,
+        dataloader_cp_us=25_000.0,  # deliberately > main_gpu_idle_us
+        idle_gaps=[
+            IdleGapRecord(start_us=2000.0, end_us=12_000.0, dur_us=10_000.0, label="CPU_OP_DOMINATED", call_stack="queues.py(10): get -> threading.py(20): wait"),
+        ],
+    )
+    matched_gaps, *_ = filter_non_sync_idle_gaps(ir_dl, {"CPU_OP_DOMINATED"})
+    assert matched_gaps == []
+    dl_findings = DataLoaderStarvationDetector().detect(ir_dl)
+    assert len(dl_findings) == 1
+    # Capped at 0.85 * 10ms = 8.5ms (NOT 0.85 * 25ms = 21.25ms)
+    assert dl_findings[0].estimated_step_gain_ms <= 8.51
+
+    # 3. RooflineOp: keeps TensorCore aten::mm when another site is scalar, skips c10d comm, neutral unknown, multi-step CP
+    ir_roof = UnifiedTraceIR(
+        source_paths=["t.json"],
+        step_summary=StepSummary(total_time_us=500_000.0, compute_us=400_000.0),  # 5 steps x 100ms
+        critical_path=CriticalPathInfo(succeeded=True, total_cp_duration_us=100_000.0),  # 1 step CP
+        compute_path_profile=ComputePathProfile(
+            total_scalar_simt_us=60_000.0,
+            families=[
+                ComputeFamilyProfile(
+                    family="gemm",
+                    backend="cublas",
+                    total_scalar_simt_kernel_count=10,
+                    total_scalar_simt_us=60_000.0,
+                    total_family_gpu_us=200_000.0,
+                    op_names=["aten::mm"],
+                    forward=ComputeDirectionProfile(
+                        direction="forward",
+                        scalar_simt_kernel_count=10,
+                        scalar_simt_total_us=60_000.0,
+                        scalar_simt_kernels=[KernelMatchStat(kernel_name="sgemm_scalar", count=10, total_us=60_000.0, exec_path="scalar_simt")],
+                    ),
+                )
+            ],
+        ),
+        op_aggregates=[
+            # 100% TensorCore aten::mm (25ms on 1-step 100ms CP -> 25% of step, must NOT be suppressed or diluted to 5%!)
+            OpAggregateRecord(
+                op_name="aten::mm",
+                call_site="transformer.py: mlp",
+                call_count=50,
+                total_gpu_us=125_000.0,
+                cp_gpu_us=25_000.0,
+                bound_type="compute",
+                kernel_breakdown=[KernelMatchStat(kernel_name="ampere_bf16_gemm", count=50, total_us=125_000.0, exec_path="tensor_core")],
+            ),
+            # Collective op must be excluded from ROOFLINE_OP
+            OpAggregateRecord(
+                op_name="c10d::allreduce_",
+                call_site="ddp.py: sync",
+                call_count=10,
+                total_gpu_us=150_000.0,
+                cp_gpu_us=30_000.0,
+                bound_type="unknown",
+                kernel_breakdown=[KernelMatchStat(kernel_name="ncclDevKernel_AllReduce", count=10, total_us=150_000.0, exec_path="other")],
+            ),
+            # Unknown custom op -> neutral GPU recs (no FlashAttention / TensorCore advice)
+            OpAggregateRecord(
+                op_name="custom::scatter_nd",
+                call_site="head.py: scatter",
+                call_count=20,
+                total_gpu_us=90_000.0,
+                cp_gpu_us=18_000.0,
+                bound_type="unknown",
+                kernel_breakdown=[KernelMatchStat(kernel_name="scatter_nd_kernel", count=20, total_us=90_000.0, exec_path="other")],
+            ),
+        ],
+    )
+    roof_findings = RooflineOpDetector().detect(ir_roof)
+    roof_ops = {f.evidence["op_name"]: f for f in roof_findings}
+    assert "aten::mm" in roof_ops
+    assert "c10d::allreduce_" not in roof_ops
+    assert "custom::scatter_nd" in roof_ops
+    assert "FlashAttention" not in " ".join(roof_ops["custom::scatter_nd"].recommendations)
+
+    # 4. StragglerComm: sub-0.5ms floor + emits BOTH exposed comm AND skew when both apply
+    ir_tiny_comm = UnifiedTraceIR(
+        source_paths=["t.json"],
+        step_summary=StepSummary(total_time_us=200.0, exposed_comm_us=50.0),
+    )
+    assert StragglerCommDetector().detect(ir_tiny_comm) == []
+
+    ir_both_comm = UnifiedTraceIR(
+        source_paths=["r0.json", "r1.json"],
+        step_summary=StepSummary(total_time_us=100_000.0, exposed_comm_us=25_000.0),
+        critical_path=CriticalPathInfo(succeeded=True, bound_breakdown_pct={"gpu_compute": 100.0}),
+        straggler_info=StragglerInfo(analyzed=True, potential_straggler_ranks=[1], max_comm_skew_us=15_000.0),
+    )
+    comm_findings = StragglerCommDetector().detect(ir_both_comm)
+    assert {f.id for f in comm_findings} == {"STRAGGLER_COMM_1", "STRAGGLER_COMM_SKEW"}
+    f1 = next(f for f in comm_findings if f.id == "STRAGGLER_COMM_1")
+    assert f1.critical_path_backed is False

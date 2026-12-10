@@ -60,7 +60,7 @@ class DataLoaderStarvationDetector(BaseDetector):
         raw_cp_us = max(dl_cp_idle_us, ir.dataloader_cp_us)
         cp_backed = ir.critical_path.succeeded and raw_cp_us > 0
         if cp_backed and raw_cp_us >= 0.25 * wait_us:
-            eff_us = min(raw_cp_us, total_us)
+            eff_us = min(raw_cp_us, wait_us, total_us)
         else:
             eff_us = min(wait_us, total_us)
         est_gain_ms = (0.85 * eff_us) / 1000.0
@@ -234,15 +234,12 @@ class DataLoaderStarvationDetector(BaseDetector):
 
 
 def _is_main_dl_gap(covering_op: str | None, call_stack: str | None) -> bool:
-    for text in (covering_op, call_stack):
-        if not text:
-            continue
-        low = text.lower()
-        if "worker" in low or "get_data_info" in low or "collate" in low:
-            continue
-        if "dataloader" in low or "main dataloader wait" in low:
-            return True
-    return False
+    combined = f"{covering_op or ''} {call_stack or ''}".lower()
+    if not combined.strip():
+        return False
+    if "worker" in combined or "get_data_info" in combined or "collate" in combined:
+        return False
+    return "dataloader" in combined or "main dataloader wait" in combined
 
 
 def _infer_worker_root_cause(dl: DataLoaderProfile) -> str:

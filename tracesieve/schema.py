@@ -163,6 +163,7 @@ class DataLoaderProfile(BaseModel):
     main_wait_count: int = 0
     main_wait_us: float = 0.0
     main_gpu_idle_us: Optional[float] = None  # exact GPU-idle time during deduped main waits
+    main_wait_spans: List[Tuple[float, float]] = Field(default_factory=list)
     main_wait_batch_ids: List[int] = Field(default_factory=list)
     worker_batch_count: int = 0
     worker_fetch_min_us: float = 0.0

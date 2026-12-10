@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
+from ..core.intervals import overlaps_any_span
 from ..schema import Finding, OpAggregateRecord, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
@@ -50,19 +51,41 @@ class RaggedLoopDetector(BaseDetector):
         if not by_site:
             return []
 
-        # Index CPU/Launch idle gaps by call stack to estimate real idle bubble attributable to the loop
+        # Index non-sync/non-checkpoint/non-DataLoader idle gaps by best-matching call site (at most 1 site per gap)
+        ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
+        dl_spans = ir.dataloader_profile.main_wait_spans
         idle_by_site_us: Dict[str, float] = defaultdict(float)
         cp_idle_by_site_us: Dict[str, float] = defaultdict(float)
         for gap in ir.idle_gaps:
+            if gap.drain_type == "sync_drain" or gap.sync_call_name is not None:
+                continue
             if gap.label not in ("CPU_OP_DOMINATED", "LAUNCH_DOMINATED", "UNTRACED_DOMINATED"):
                 continue
+            if "dataloader" in (gap.covering_cpu_op or "").lower() or "dataloader" in (gap.call_stack or "").lower():
+                continue
+            if overlaps_any_span(gap.start_us, gap.end_us, ckpt_spans) or overlaps_any_span(gap.start_us, gap.end_us, dl_spans):
+                continue
             stack = gap.call_stack or gap.covering_cpu_op or ""
+            if not stack:
+                continue
+            best_site = None
+            best_score = -1
             for site in by_site:
-                site_leaf = site.split("->")[-1].strip()
-                if site_leaf and site_leaf != "<top-level>" and site_leaf in stack:
-                    idle_by_site_us[site] += gap.dur_us
-                    if gap.on_critical_path:
-                        cp_idle_by_site_us[site] += gap.dur_us
+                if site != "<top-level>" and site in stack:
+                    score = 10_000 + len(site)
+                else:
+                    site_leaf = site.split("->")[-1].strip()
+                    if site_leaf and site_leaf != "<top-level>" and site_leaf in stack:
+                        score = len(site_leaf)
+                    else:
+                        continue
+                if score > best_score:
+                    best_score = score
+                    best_site = site
+            if best_site is not None:
+                idle_by_site_us[best_site] += gap.dur_us
+                if gap.on_critical_path:
+                    cp_idle_by_site_us[best_site] += gap.dur_us
 
         findings: List[Finding] = []
         total_ms = ir.step_summary.total_time_ms
@@ -86,12 +109,20 @@ class RaggedLoopDetector(BaseDetector):
             # Conservative estimate of recoverable step time:
             # ~70% of dispatch overhead/idle + ~35% of tiny-kernel GPU time via batched parallelization
             cp_backed = ir.critical_path.succeeded and (cp_gpu_us > 0 or site_cp_idle_us > 0)
-            effective_idle_us = site_cp_idle_us if (cp_backed and site_cp_idle_us > 0) else site_idle_us
-            effective_gpu_us = cp_gpu_us if (cp_backed and cp_gpu_us > 0) else total_gpu_us
+            effective_idle_us = (
+                site_cp_idle_us
+                if (cp_backed and site_cp_idle_us >= 0.25 * site_idle_us and site_cp_idle_us > 0)
+                else site_idle_us
+            )
+            effective_gpu_us = (
+                cp_gpu_us
+                if (cp_backed and cp_gpu_us >= 0.25 * total_gpu_us and cp_gpu_us > 0)
+                else total_gpu_us
+            )
             dispatch_overhead_us = max(effective_idle_us, max(0.0, total_cpu_us - total_gpu_us))
             est_gain_ms = (0.70 * dispatch_overhead_us + 0.35 * effective_gpu_us) / 1000.0
 
-            if est_gain_ms < 0.05 and total_calls < 20:
+            if est_gain_ms < 0.05:
                 continue
 
             sample_ops = [

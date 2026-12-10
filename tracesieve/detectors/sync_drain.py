@@ -38,7 +38,8 @@ class SyncDrainDetector(BaseDetector):
             total_us = sum(g.dur_us for g in gaps)
             cp_us = sum(g.dur_us for g in gaps if g.on_critical_path)
             cp_backed = ir.critical_path.succeeded and cp_us > 0
-            eff_us = cp_us if cp_backed else total_us
+            # Partial-window CP guard matching base.py:67
+            eff_us = cp_us if (cp_backed and cp_us >= 0.25 * total_us) else total_us
             est_gain_ms = (0.85 * eff_us) / 1000.0
             if est_gain_ms < 0.1:
                 continue
