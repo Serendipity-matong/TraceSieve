@@ -238,3 +238,79 @@ def test_trace_index_single_pass_bucketing_and_layer_dag() -> None:
                 if target not in allowed[layer]:
                     violations.append(f"{rel} ({layer}) -> {target}")
     assert violations == [], f"Architecture layer violations: {violations}"
+
+
+def test_batch1_trace_index_op_tree_loader_and_cp_alignment_regressions(tmp_path) -> None:
+    """Verify Batch 1 fixes: corr/ext_id isolation, driver dedup, enclosing op, rank ordering, and CP alignment."""
+    import json
+
+    from tracesieve.core.loader import discover_trace_files, load_trace_index
+    from tracesieve.core.trace_index import build_trace_index
+    from tracesieve.engine import analyze_trace
+
+    # 1. trace_index: malformed fields, null pid/stream, and correlation vs External id isolation
+    noisy_events = [
+        {"ph": "X", "cat": "kernel", "name": "bad_no_ts", "dur": 100.0},
+        {"ph": "X", "cat": "cpu_op", "name": "zero_dur_op", "pid": None, "tid": None, "ts": 1000.0, "dur": 0.0, "args": "not_a_dict"},
+        # Non-launch runtime with External id=1 (no correlation!) must NOT collide with GPU kernel correlation=1
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaGetDevice", "pid": 1, "tid": 1, "ts": 500.0, "dur": 5.0, "args": {"External id": 1}},
+        # Adjacent short aten::empty ending 0.2us before launch must NOT steal kernel from enclosing aten::mm
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 1, "ts": 1000.0, "dur": 50.0},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::empty", "pid": 1, "tid": 1, "ts": 1005.0, "dur": 4.8},
+        # cuda_runtime wrapping cuda_driver sharing correlation=1 must NOT double-count kernel
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 1010.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "cuda_driver", "name": "cuLaunchKernel", "pid": 1, "tid": 1, "ts": 1012.0, "dur": 6.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 1050.0, "dur": 500.0, "args": {"correlation": 1, "stream": None}},
+    ]
+    idx = build_trace_index(noisy_events)
+    assert idx.main_pid == "1"
+    assert idx.runtime_by_corr[1] == (1010.0, 1020.0, "cudaLaunchKernel")
+    assert len(idx.gpu_events) == 1
+    assert idx.gpu_events[0].stream == "7"
+
+    ot = build_op_tree(idx)
+    by_op = {o.op_name: o for o in ot.op_aggregates}
+    assert "aten::mm" in by_op
+    assert "aten::empty" not in by_op
+    assert by_op["aten::mm"].total_kernel_launches == 1
+    assert abs(by_op["aten::mm"].total_gpu_us - 500.0) < 1e-6
+
+    # 2. loader: explicit rank_0 must not be stolen by alphabetically earlier unranked file,
+    #    and top-level array / null traceEvents must load cleanly
+    dir_ranks = tmp_path / "ranks"
+    dir_ranks.mkdir()
+    (dir_ranks / "a_unranked.json").write_text(json.dumps({"traceEvents": []}), encoding="utf-8")
+    (dir_ranks / "rank_0.json").write_text(json.dumps({"traceEvents": None}), encoding="utf-8")
+    found = discover_trace_files(dir_ranks)
+    assert found[0].endswith("rank_0.json")
+    assert found[1].endswith("a_unranked.json")
+    idx_null, _ = load_trace_index(found, 0)
+    assert idx_null.gpu_events == []
+
+    arr_file = tmp_path / "array_trace.json"
+    arr_file.write_text(json.dumps([{"ph": "X", "cat": "kernel", "name": "k", "ts": 10.0, "dur": 5.0}]), encoding="utf-8")
+    idx_arr, _ = load_trace_index({0: str(arr_file)}, 0)
+    assert len(idx_arr.gpu_events) == 1
+
+    # 3. engine CP alignment: hidden aux-stream kernel & GPU-hidden DataLoader wait must NOT get CP credit
+    cp_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 0.0, "dur": 10000.0},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 1, "ts": 10.0, "dur": 30.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 15.0, "dur": 10.0, "args": {"correlation": 10}},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::relu", "pid": 1, "tid": 1, "ts": 50.0, "dur": 30.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 55.0, "dur": 10.0, "args": {"correlation": 11}},
+        # Main stream GEMM occupies [100, 10000] (entire step GPU-busy)
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 100.0, "dur": 9900.0, "args": {"correlation": 10, "stream": 7}},
+        # Aux stream relu completely hidden behind GEMM [200, 1200]
+        {"ph": "X", "cat": "kernel", "name": "relu_kernel", "pid": 0, "tid": 8, "ts": 200.0, "dur": 1000.0, "args": {"correlation": 11, "stream": 8}},
+        # DataLoader wait completely hidden behind GEMM [500, 4500]
+        {"ph": "X", "cat": "user_annotation", "name": "enumerate(DataLoader)#_MultiProcessingDataLoaderIter.__next__", "pid": 1, "tid": 1, "ts": 500.0, "dur": 4000.0},
+    ]
+    cp_file = tmp_path / "cp_hidden.json"
+    cp_file.write_text(json.dumps({"traceEvents": cp_events}), encoding="utf-8")
+    rep = analyze_trace(cp_file, enable_critical_path=True)
+    assert rep.ir.critical_path.succeeded is True
+    ops = {o.op_name: o for o in rep.ir.op_aggregates}
+    assert ops["aten::mm"].cp_gpu_us == 9900.0
+    assert ops["aten::relu"].cp_gpu_us == 0.0
+    assert rep.ir.dataloader_cp_us == 0.0

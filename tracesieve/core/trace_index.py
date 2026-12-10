@@ -1,13 +1,14 @@
 """Single-pass pre-bucketed Kineto trace index shared by all native analyzers.
 
 Scanning raw Chrome Trace JSON dicts once into lightweight NamedTuples avoids
-9× redundant passes over hundreds of thousands of raw dicts and guarantees
+9x redundant passes over hundreds of thousands of raw dicts and guarantees
 consistent `pid`/`tid`, capability probing, `main_pid` inference, and
 correlation-ID lookup across every analyzer.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -20,11 +21,47 @@ from .kineto import (
     RUNTIME_CATS,
     format_shape,
     is_comm_kernel_name,
+    is_launch_runtime_name,
     is_main_dataloader_wait_name,
 )
 
 _STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
 _HOST_SPAN_CATS = frozenset({"python_function", "user_annotation", "dataloader_timing"})
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _safe_int(val: Any, default: int = -1) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_id(val: Any) -> str:
+    return "" if val is None else str(val)
+
+
+def _runtime_priority(cat: str, name: str) -> int:
+    is_launch = is_launch_runtime_name(name)
+    is_driver = cat == "cuda_driver"
+    if not is_driver and is_launch:
+        return 3
+    if is_driver and is_launch:
+        return 2
+    if not is_driver:
+        return 1
+    return 0
 
 
 class GpuEvent(NamedTuple):
@@ -33,7 +70,7 @@ class GpuEvent(NamedTuple):
     dur: float
     cat: str  # kernel | gpu_memcpy | gpu_memset
     name: str
-    stream: Any
+    stream: str
     corr: int
     ext_id: int
     is_comm: bool
@@ -47,6 +84,7 @@ class RuntimeEvent(NamedTuple):
     dur: float
     name: str
     corr: int
+    cat: str = "cuda_runtime"
 
 
 class CpuOpEvent(NamedTuple):
@@ -95,6 +133,7 @@ def build_trace_index(
     gpu_events: List[GpuEvent] = []
     runtime_events: List[RuntimeEvent] = []
     runtime_by_corr: Dict[int, Tuple[float, float, str]] = {}
+    runtime_by_corr_prio: Dict[int, int] = {}
     cpu_ops: List[CpuOpEvent] = []
     host_spans: List[HostSpanEvent] = []
 
@@ -112,9 +151,10 @@ def build_trace_index(
         if not isinstance(ev, dict):
             continue
         ph = ev.get("ph")
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        args = ev.get("args") or {}
+        cat = str(ev.get("cat") or "").lower()
+        name = str(ev.get("name") or "")
+        raw_args = ev.get("args")
+        args = raw_args if isinstance(raw_args, dict) else {}
 
         # Capability flags also cover non-X events if present, matching legacy probe behavior
         if cat in GPU_CATS:
@@ -124,13 +164,16 @@ def build_trace_index(
                 has_nccl = True
             if ph != "X":
                 continue
-            dur = float(ev.get("dur", 0.0) or 0.0)
-            if dur < 0:
+            ts = _safe_float(ev.get("ts"))
+            dur = _safe_float(ev.get("dur"))
+            if ts is None or dur is None or dur <= 0.0:
                 continue
-            ts = float(ev.get("ts", 0.0) or 0.0)
-            corr = int(args.get("correlation", -1) or -1)
-            ext_id = int(args.get("External id", -1) or -1)
-            stream = args.get("stream", ev.get("tid", 0))
+            corr = _safe_int(args.get("correlation"))
+            ext_id = _safe_int(args.get("External id"))
+            raw_stream = args.get("stream")
+            if raw_stream is None:
+                raw_stream = ev.get("tid")
+            stream = "0" if raw_stream is None else str(raw_stream)
             gpu_events.append(
                 GpuEvent(ts, ts + dur, dur, cat, name, stream, corr, ext_id, is_comm)
             )
@@ -141,41 +184,45 @@ def build_trace_index(
                 has_sync = True
             if ph != "X":
                 continue
-            dur = float(ev.get("dur", 0.0) or 0.0)
-            if dur < 0:
+            ts = _safe_float(ev.get("ts"))
+            dur = _safe_float(ev.get("dur"))
+            if ts is None or dur is None or dur < 0.0:
                 continue
-            ts = float(ev.get("ts", 0.0) or 0.0)
             end = ts + dur
-            pid = str(ev.get("pid", ""))
-            tid = str(ev.get("tid", ""))
+            pid = _norm_id(ev.get("pid"))
+            tid = _norm_id(ev.get("tid"))
             if pid:
                 runtime_pid_votes[pid] += 1
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
+            # Strictly read `correlation` (never mix with `External id` space)
+            corr = _safe_int(args.get("correlation"))
             if corr > 0:
-                runtime_by_corr[corr] = (ts, end, name)
-            runtime_events.append(RuntimeEvent(pid, tid, ts, end, dur, name, corr))
+                prio = _runtime_priority(cat, name)
+                if prio >= runtime_by_corr_prio.get(corr, -1):
+                    runtime_by_corr[corr] = (ts, end, name)
+                    runtime_by_corr_prio[corr] = prio
+            runtime_events.append(RuntimeEvent(pid, tid, ts, end, dur, name, corr, cat))
             continue
 
         if cat == "cpu_op":
-            if name.startswith("ProfilerStep"):
-                m = _STEP_RE.match(name)
-                if m:
-                    steps.add(int(m.group(1)))
             raw_dims = args.get("Input Dims")
             if not has_shapes and raw_dims:
                 has_shapes = True
             if ph != "X":
                 continue
-            dur = float(ev.get("dur", 0.0) or 0.0)
-            if dur < 0:
+            ts = _safe_float(ev.get("ts"))
+            dur = _safe_float(ev.get("dur"))
+            if ts is None or dur is None or dur <= 0.0:
                 continue
-            ts = float(ev.get("ts", 0.0) or 0.0)
-            pid = str(ev.get("pid", ""))
-            tid = str(ev.get("tid", ""))
+            if name.startswith("ProfilerStep"):
+                m = _STEP_RE.match(name)
+                if m:
+                    steps.add(int(m.group(1)))
+            pid = _norm_id(ev.get("pid"))
+            tid = _norm_id(ev.get("tid"))
             if pid and name.startswith("ProfilerStep"):
                 explicit_pid_votes[pid] += 5
             shape_str = format_shape(raw_dims) if raw_dims else ""
-            ext_id = int(args.get("External id", -1) or -1)
+            ext_id = _safe_int(args.get("External id"))
             cpu_ops.append(CpuOpEvent(pid, tid, ts, ts + dur, dur, name, shape_str, ext_id))
             continue
 
@@ -183,20 +230,20 @@ def build_trace_index(
             if cat == "python_function":
                 has_py = True
             elif cat == "user_annotation":
-                if name.startswith("ProfilerStep"):
-                    m = _STEP_RE.match(name)
-                    if m:
-                        steps.add(int(m.group(1)))
                 if not has_shapes and args.get("Input Dims"):
                     has_shapes = True
             if ph != "X":
                 continue
-            dur = float(ev.get("dur", 0.0) or 0.0)
-            if dur < 0:
+            ts = _safe_float(ev.get("ts"))
+            dur = _safe_float(ev.get("dur"))
+            if ts is None or dur is None or dur <= 0.0:
                 continue
-            ts = float(ev.get("ts", 0.0) or 0.0)
-            pid = str(ev.get("pid", ""))
-            tid = str(ev.get("tid", ""))
+            if cat == "user_annotation" and name.startswith("ProfilerStep"):
+                m = _STEP_RE.match(name)
+                if m:
+                    steps.add(int(m.group(1)))
+            pid = _norm_id(ev.get("pid"))
+            tid = _norm_id(ev.get("tid"))
             if pid:
                 if cat in DL_TIMING_CATS and is_main_dataloader_wait_name(name):
                     explicit_pid_votes[pid] += 10

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import is_wrapper_frame, normalize_frame_name
-from ..core.kineto import classify_compute_kernel_path, infer_bound_type
+from ..core.kineto import classify_compute_kernel_path, infer_bound_type, is_launch_runtime_name
 from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import KernelMatchStat, OpAggregateRecord
 
@@ -116,10 +116,21 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
     if not gpu_by_corr and not gpu_by_ext:
         return OpTreeResult()
 
-    rt_launches_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, int]]] = defaultdict(list)
+    # Deduplicate runtime launches per correlation ID (prefer non-driver launch calls)
+    best_rt_by_corr: Dict[int, Tuple[int, str, str, float, float, float, str]] = {}
     for rt in idx.runtime_events:
-        if rt.corr > 0:
-            rt_launches_by_thread[(rt.pid, rt.tid)].append((rt.ts, rt.end, rt.dur, rt.name, rt.corr))
+        if rt.corr <= 0 or rt.corr not in gpu_by_corr:
+            continue
+        is_driver = rt.cat == "cuda_driver"
+        is_launch = is_launch_runtime_name(rt.name)
+        prio = (2 if not is_driver else 0) + (1 if is_launch else 0)
+        prev = best_rt_by_corr.get(rt.corr)
+        if prev is None or prio > prev[0]:
+            best_rt_by_corr[rt.corr] = (prio, rt.pid, rt.tid, rt.ts, rt.end, rt.dur, rt.name)
+
+    rt_launches_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, int]]] = defaultdict(list)
+    for corr, (_prio, pid, tid, ts, end, dur, name) in best_rt_by_corr.items():
+        rt_launches_by_thread[(pid, tid)].append((ts, end, dur, name, corr))
 
     cpu_ops = [
         (op.pid, op.tid, op.ts, op.end, op.dur, op.name, op.shape_str, op.ext_id)
@@ -162,6 +173,8 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
         t_ops = ops_by_thread.get(tkey)
         if not t_ops:
             for rts, rend, rdur, rname, corr in valid_launches:
+                if corr in assigned_corrs:
+                    continue
                 orphan_launches.append((tkey[0], tkey[1], rts, rend, rdur, rname, corr))
                 assigned_corrs.add(corr)
             continue
@@ -172,6 +185,8 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
         n_ops = len(t_ops)
 
         for rts, rend, rdur, rname, corr in valid_launches:
+            if corr in assigned_corrs:
+                continue
             while oi < n_ops and t_ops[oi][0] <= rts + 0.5:
                 if t_ops[oi][1] >= rts - 0.5:
                     active_ops.append(t_ops[oi])
@@ -179,9 +194,11 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
             if active_ops:
                 active_ops = [op for op in active_ops if op[1] >= rts - 0.5]
 
-            # Innermost enclosing cpu_op (smallest duration containing launch start)
-            if active_ops:
-                innermost = min(active_ops, key=lambda x: x[2])
+            # Innermost enclosing cpu_op (prefer strict containment of [rts, rend], then +-0.5us tolerance)
+            strict_enclosing = [op for op in active_ops if op[0] <= rts and op[1] >= rend]
+            candidates = strict_enclosing or [op for op in active_ops if op[1] >= rend - 0.5]
+            if candidates:
+                innermost = min(candidates, key=lambda x: x[2])
                 op_matched_gpu[innermost[3]].extend(gpu_by_corr[corr])
                 assigned_corrs.add(corr)
             else:

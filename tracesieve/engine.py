@@ -41,7 +41,14 @@ def analyze_trace(
 ) -> DiagnosisReport:
     """Analyze a single PyTorch Kineto trace file or multi-rank trace directory."""
     rank_files = discover_trace_files(trace_path)
-    primary_rank = rank if (rank is not None and rank in rank_files) else sorted(rank_files.keys())[0]
+    early_warnings: List[str] = []
+    if rank is not None and rank not in rank_files:
+        primary_rank = sorted(rank_files.keys())[0]
+        early_warnings.append(
+            f"Requested rank {rank} not found in {sorted(rank_files.keys())}; fell back to rank {primary_rank}."
+        )
+    else:
+        primary_rank = rank if rank is not None else sorted(rank_files.keys())[0]
 
     primary_index, _ = load_trace_index(rank_files, primary_rank)
 
@@ -83,12 +90,13 @@ def analyze_trace(
     op_res = build_op_tree(focus_index)
 
     # 3. Native step-scoped causal Critical Path DAG
+    cp_instance_id = 0 if annotation is not None else chosen_step_idx
     cp_res = (
         analyze_critical_path(
             focus_index,
             rank=focus_rank,
             annotation=annotation,
-            instance_id=chosen_step_idx,
+            instance_id=cp_instance_id,
             main_pid=resolved_main_pid,
         )
         if enable_critical_path
@@ -108,6 +116,7 @@ def analyze_trace(
         compute_path_profile=compute_profile,
         dataloader_wait_us=dl_profile.main_wait_us,
         dataloader_call_count=dl_profile.main_wait_count,
+        warnings=early_warnings,
     )
 
     # Exact GPU-idle time during main-process DataLoader waits
@@ -157,10 +166,8 @@ def analyze_trace(
                 cp_res.cp_correlations,
                 cp_res.critical_path.cp_intervals,
                 op_res,
-                dl_intervals,
             )
-            if cp_res.cp_data_loading_us > ir.dataloader_cp_us:
-                ir.dataloader_cp_us = cp_res.cp_data_loading_us
+            ir.dataloader_cp_us = cp_res.cp_data_loading_us
         elif cp_res.critical_path.succeeded and cp_res.critical_path.rank != focus_rank:
             ir.warnings.append(
                 f"Skipped critical-path alignment because critical path ran on rank {cp_res.critical_path.rank} "
@@ -241,16 +248,17 @@ def _align_critical_path(
     cp_corrs: Set[int],
     cp_intervals: List[Tuple[float, float]],
     op_res: OpTreeResult,
-    dataloader_intervals: List[Tuple[float, float]],
 ) -> None:
-    """Map critical-path correlation IDs and time intervals onto ops, idle gaps, and DataLoader waits."""
+    """Map critical-path correlation IDs and time intervals onto ops and idle gaps."""
+    has_cp_corrs = bool(cp_corrs)
     for op in ir.op_aggregates:
         key = (op.op_name, op.call_site)
         gpu_events = op_res.op_gpu_events.get(key, [])
         cp_us = 0.0
         for gts, gdur, corr in gpu_events:
-            if corr > 0 and corr in cp_corrs:
-                cp_us += gdur
+            if has_cp_corrs and corr > 0:
+                if corr in cp_corrs:
+                    cp_us += gdur
             elif cp_intervals and interval_overlap_us(gts, gts + gdur, cp_intervals) > 0.5 * gdur:
                 cp_us += gdur
         op.cp_gpu_us = cp_us
@@ -261,7 +269,3 @@ def _align_critical_path(
             ov = interval_overlap_us(gap.start_us, gap.end_us, cp_intervals)
             gap.cp_overlap_ratio = (ov / gap.dur_us) if gap.dur_us > 0 else 0.0
             gap.on_critical_path = gap.cp_overlap_ratio >= 0.3
-
-        ir.dataloader_cp_us = sum(
-            interval_overlap_us(s, e, cp_intervals) for s, e in dataloader_intervals
-        )

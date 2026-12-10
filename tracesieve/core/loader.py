@@ -49,16 +49,21 @@ def discover_trace_files(path: str | Path) -> Dict[int, str]:
         raise FileNotFoundError(f"No PyTorch Kineto trace (.json or .json.gz with traceEvents) found in: {p}")
 
     rank_map: Dict[int, str] = {}
-    fallback_rank = 0
+    unranked: List[Path] = []
     for f in files:
         rank = _infer_rank_from_filename(f.name, default=None)
         if rank is None:
             rank = _infer_rank_from_metadata(f)
-        if rank is None or rank in rank_map:
-            while fallback_rank in rank_map:
-                fallback_rank += 1
-            rank = fallback_rank
-        rank_map[rank] = str(f)
+        if rank is not None and rank not in rank_map:
+            rank_map[rank] = str(f)
+        else:
+            unranked.append(f)
+
+    fallback_rank = 0
+    for f in unranked:
+        while fallback_rank in rank_map:
+            fallback_rank += 1
+        rank_map[fallback_rank] = str(f)
     return dict(sorted(rank_map.items()))
 
 
@@ -116,12 +121,22 @@ def load_trace_index(
 ) -> Tuple[TraceIndex, Dict[str, Any]]:
     """Load one rank's trace and build its single-pass `TraceIndex` + capabilities."""
     data = raw_trace if raw_trace is not None else load_raw_trace(rank_files[primary_rank])
+    if isinstance(data, list):
+        events: List[Dict[str, Any]] = data
+        wrapped: Dict[str, Any] = {"traceEvents": events}
+    elif isinstance(data, dict):
+        raw_events = data.get("traceEvents")
+        events = raw_events if isinstance(raw_events, list) else []
+        wrapped = data
+    else:
+        events = []
+        wrapped = {"traceEvents": []}
     index = build_trace_index(
-        data.get("traceEvents", []),
+        events,
         num_ranks=len(rank_files),
         rank_ids=sorted(rank_files.keys()),
     )
-    return index, data
+    return index, wrapped
 
 
 def probe_capabilities(
