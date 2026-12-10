@@ -13,11 +13,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import normalize_frame_name
 from ..core.intervals import merge_intervals
+from ..core.kineto import GPU_CATS as _GPU_CATS, is_comm_kernel_name
 from ..core.loader import load_raw_trace
-from ..extractors.comm import is_comm_kernel_name
-from ..schema import StragglerInfo
-
-_GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
+from ..schema import KernelMatchStat, StragglerInfo
 
 
 @dataclass
@@ -160,3 +158,41 @@ def analyze_distributed(
     res.straggler_info.max_comm_skew_us = worst_skew_us
     res.straggler_info.worst_collective_name = worst_name
     return res
+
+
+def extract_comm_kernels(events: List[Dict[str, Any]]) -> Tuple[int, List[KernelMatchStat]]:
+    """Aggregate GPU collective communication kernels on the analyzed rank."""
+    by_name: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0.0])
+    total_count = 0
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        if str(ev.get("cat", "")).lower() != "kernel":
+            continue
+        dur = float(ev.get("dur", 0.0) or 0.0)
+        if dur <= 0:
+            continue
+        name = str(ev.get("name", ""))
+        if not name or not is_comm_kernel_name(name):
+            continue
+        clean = normalize_frame_name(name)
+        entry = by_name[clean]
+        entry[0] += 1.0
+        entry[1] += dur
+        total_count += 1
+
+    if not by_name:
+        return 0, []
+
+    ranked = sorted(by_name.items(), key=lambda x: -x[1][1])[:10]
+    stats = [
+        KernelMatchStat(
+            kernel_name=kname,
+            count=int(cnt),
+            total_us=tot,
+            avg_us=(tot / cnt) if cnt > 0 else 0.0,
+            exec_path="comm",
+        )
+        for kname, (cnt, tot) in ranked
+    ]
+    return total_count, stats

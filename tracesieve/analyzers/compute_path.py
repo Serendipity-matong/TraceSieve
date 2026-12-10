@@ -7,13 +7,13 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.intervals import keep_outermost_intervals
+from ..core.kineto import classify_compute_kernel_path, infer_main_pid
 from ..schema import (
     ComputeDirectionProfile,
     ComputeFamilyProfile,
     ComputePathProfile,
     KernelMatchStat,
 )
-from .common import classify_compute_kernel_path, infer_main_pid
 
 _BWD_MARKERS = (
     "backward",

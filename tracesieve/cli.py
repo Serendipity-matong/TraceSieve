@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .engine import analyze_trace, compare_traces
-from .reporter import render_comparison_markdown, render_markdown_report
+from .reporting import render_comparison_markdown, render_markdown_report
 
 
 def build_parser() -> argparse.ArgumentParser:

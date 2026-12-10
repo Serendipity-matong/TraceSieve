@@ -9,8 +9,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.frames import dedup_frames, normalize_frame_name
 from ..core.intervals import keep_outermost_intervals, merge_intervals
+from ..core.kineto import DL_TIMING_CATS, infer_main_pid, is_main_dataloader_wait_name
 from ..schema import DataLoaderProfile, WorkerBatchRecord
-from .common import DL_TIMING_CATS, infer_main_pid, is_main_dataloader_wait_name
 
 _WORKER_EVENT_CATS = DL_TIMING_CATS | frozenset({"cpu_op", "python_function"})
 _BATCH_ID_RE = re.compile(r"batch[\s/_#-]*(\d+)", re.IGNORECASE)

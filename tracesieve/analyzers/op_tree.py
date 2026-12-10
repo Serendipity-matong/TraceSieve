@@ -15,11 +15,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import is_wrapper_frame, normalize_frame_name
-from ..extractors.common import classify_compute_kernel_path, format_shape, infer_bound_type
+from ..core.kineto import (
+    GPU_CATS as _GPU_CATS,
+    RUNTIME_CATS as _RUNTIME_CATS,
+    classify_compute_kernel_path,
+    format_shape,
+    infer_bound_type,
+)
 from ..schema import KernelMatchStat, OpAggregateRecord
-
-_RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime"})
-_GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
 
 
 @dataclass

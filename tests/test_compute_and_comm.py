@@ -8,7 +8,7 @@ from pathlib import Path
 from tracesieve import analyze_trace
 from tracesieve.detectors.compute_path import ScalarComputePathDetector
 from tracesieve.detectors.roofline_op import RooflineOpDetector
-from tracesieve.reporter import render_markdown_report
+from tracesieve.reporting import render_markdown_report
 from tracesieve.schema import (
     ComputeDirectionProfile,
     ComputeFamilyProfile,

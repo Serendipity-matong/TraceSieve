@@ -9,7 +9,7 @@ import plotly.express as px
 import streamlit as st
 
 from tracesieve.engine import analyze_trace, compare_traces
-from tracesieve.reporter import render_comparison_markdown, render_markdown_report
+from tracesieve.reporting import render_comparison_markdown, render_markdown_report
 
 st.set_page_config(page_title="TraceSieve — PyTorch Trace Diagnosis", layout="wide")
 st.title("TraceSieve — Critical-Path-Aware PyTorch Trace Diagnosis")

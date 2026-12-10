@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from tracesieve import analyze_trace, compare_traces
-from tracesieve.reporter import render_comparison_markdown, render_markdown_report
+from tracesieve.reporting import render_comparison_markdown, render_markdown_report
 
 
 def _build_occ4d_baseline_trace(path: Path) -> Path:
@@ -451,7 +451,7 @@ def test_gpu_wait_detector_surfaces_queued_stream_wait_and_runtime_starvation() 
     """High-share UNEXPLAINED_GPU_WAIT (StreamWaitEvent) must emit GPU_QUEUE_WAIT; non-sync RUNTIME_DOMINATED goes to LAUNCH_OVERHEAD."""
     from tracesieve.detectors.gpu_wait import GpuWaitDetector
     from tracesieve.detectors.launch_overhead import LaunchOverheadDetector
-    from tracesieve.reporter import render_markdown_report
+    from tracesieve.reporting import render_markdown_report
     from tracesieve.schema import DiagnosisReport, IdleGapRecord, StepSummary, UnifiedTraceIR
 
     # Case 1: Queued GPU stream wait behind a cross-stream event dependency

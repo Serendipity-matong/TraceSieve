@@ -11,7 +11,7 @@ from .i18n import (
     localize_finding,
     normalize_lang,
 )
-from .schema import ComparisonReport, DiagnosisReport, Finding, Severity
+from ..schema import ComparisonReport, DiagnosisReport, Finding, Severity
 
 _BADGE = {
     Severity.P0: "🔴 P0",

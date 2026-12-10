@@ -11,11 +11,15 @@ from .analyzers import (
     analyze_distributed,
     analyze_timeline,
     build_op_tree,
+    extract_checkpoint_profile,
+    extract_comm_kernels,
+    extract_compute_path_profile,
+    extract_dataloader_profile,
 )
 from .core.intervals import interval_overlap_us
+from .core.kineto import infer_main_pid
 from .core.loader import discover_trace_files, pick_steady_state_step, probe_capabilities
 from .detectors import DEFAULT_DETECTORS, BaseDetector
-from .extractors import run_extractors
 from .schema import (
     ComparisonMetricDiff,
     ComparisonReport,
@@ -65,11 +69,17 @@ def analyze_trace(
     focus_events = focus_raw.get("traceEvents", [])
     chosen_step, chosen_step_idx = pick_steady_state_step(focus_caps.profiler_steps, step)
 
-    # 2. Native single-rank extractors & micro analyzers (all sharing one parsed event list)
-    ext = run_extractors(focus_events)
+    # 2. Native single-rank analyzers (all sharing one parsed event list)
+    main_pid = infer_main_pid(focus_events)
+    dl_profile, dl_intervals = extract_dataloader_profile(focus_events, main_pid=main_pid)
+    resolved_main_pid = dl_profile.main_pid or main_pid
+    ckpt_profile = extract_checkpoint_profile(focus_events, main_pid=resolved_main_pid)
+    compute_profile = extract_compute_path_profile(focus_events, main_pid=resolved_main_pid)
+    comm_count, top_comm_kernels = extract_comm_kernels(focus_events)
+
     tl_res = analyze_timeline(
         focus_events,
-        dataloader_intervals=ext.dataloader_intervals,
+        dataloader_intervals=dl_intervals,
         rank=focus_rank,
     )
     tl_res.step_summary.step_id = chosen_step
@@ -82,7 +92,7 @@ def analyze_trace(
             rank=focus_rank,
             annotation=annotation,
             instance_id=chosen_step_idx,
-            main_pid=ext.dataloader_profile.main_pid,
+            main_pid=resolved_main_pid,
         )
         if enable_critical_path
         else None
@@ -96,24 +106,24 @@ def analyze_trace(
         step_summary=tl_res.step_summary,
         idle_gaps=tl_res.idle_gaps,
         op_aggregates=op_res.op_aggregates,
-        dataloader_profile=ext.dataloader_profile,
-        checkpoint_profile=ext.checkpoint_profile,
-        compute_path_profile=ext.compute_path_profile,
-        dataloader_wait_us=ext.dataloader_profile.main_wait_us,
-        dataloader_call_count=ext.dataloader_profile.main_wait_count,
+        dataloader_profile=dl_profile,
+        checkpoint_profile=ckpt_profile,
+        compute_path_profile=compute_profile,
+        dataloader_wait_us=dl_profile.main_wait_us,
+        dataloader_call_count=dl_profile.main_wait_count,
     )
 
     # Exact GPU-idle time during main-process DataLoader waits
-    if ext.dataloader_intervals:
+    if dl_intervals:
         if tl_res.gpu_busy_intervals:
             ir.dataloader_profile.main_gpu_idle_us = sum(
                 max(0.0, (e - s) - interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
-                for s, e in ext.dataloader_intervals
+                for s, e in dl_intervals
             )
         elif ir.idle_gaps:
             sorted_gaps = sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
             ir.dataloader_profile.main_gpu_idle_us = sum(
-                interval_overlap_us(s, e, sorted_gaps) for s, e in ext.dataloader_intervals
+                interval_overlap_us(s, e, sorted_gaps) for s, e in dl_intervals
             )
 
     # Exact GPU-idle time during each model checkpoint save
@@ -138,9 +148,9 @@ def analyze_trace(
     if dist_res is not None:
         ir.straggler_info = dist_res.straggler_info
 
-    if ext.top_comm_kernels:
-        ir.straggler_info.total_comm_kernel_count = ext.total_comm_kernel_count
-        ir.straggler_info.top_comm_kernels = ext.top_comm_kernels
+    if top_comm_kernels:
+        ir.straggler_info.total_comm_kernel_count = comm_count
+        ir.straggler_info.top_comm_kernels = top_comm_kernels
 
     if cp_res is not None:
         ir.critical_path = cp_res.critical_path
@@ -150,7 +160,7 @@ def analyze_trace(
                 cp_res.cp_correlations,
                 cp_res.critical_path.cp_intervals,
                 op_res,
-                ext.dataloader_intervals,
+                dl_intervals,
             )
             if cp_res.cp_data_loading_us > ir.dataloader_cp_us:
                 ir.dataloader_cp_us = cp_res.cp_data_loading_us

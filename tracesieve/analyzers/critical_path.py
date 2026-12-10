@@ -21,23 +21,17 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.intervals import keep_outermost_intervals, merge_intervals
-from ..extractors.comm import is_comm_kernel_name
-from ..extractors.common import infer_main_pid, is_main_dataloader_wait_name
+from ..core.kineto import (
+    GPU_CATS as _GPU_CATS,
+    RUNTIME_CATS as _RUNTIME_CATS,
+    SYNC_CALL_NAMES,
+    TIMING_GATED_MEMCPY_NAMES as _TIMING_GATED_MEMCPY_NAMES,
+    infer_main_pid,
+    is_comm_kernel_name,
+    is_launch_runtime_name as _is_launch_runtime_name,
+    is_main_dataloader_wait_name,
+)
 from ..schema import CriticalPathInfo
-from .timeline import SYNC_CALL_NAMES, _TIMING_GATED_MEMCPY_NAMES
-
-_GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
-_RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime"})
-
-
-def _is_launch_runtime_name(name: str) -> bool:
-    low = name.lower()
-    return (
-        "launch" in low
-        or "memcpyasync" in low
-        or "memsetasync" in low
-        or "graphlaunch" in low
-    )
 
 
 @dataclass

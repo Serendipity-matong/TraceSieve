@@ -1,11 +1,74 @@
-"""Shared helper utilities for Kineto raw-event domain extractors."""
+"""Canonical PyTorch Kineto event classification constants and pure predicates.
+
+This bottom-layer module has zero imports from other `tracesieve` packages so
+that `core`, `analyzers`, and `detectors` share one source of truth without
+layer inversion.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
+GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
+RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime"})
 DL_TIMING_CATS = frozenset({"user_annotation", "dataloader_timing"})
+
+EXPLICIT_SYNC_NAMES = frozenset(
+    {
+        "cudaDeviceSynchronize",
+        "cudaStreamSynchronize",
+        "cudaEventSynchronize",
+        "hipDeviceSynchronize",
+        "hipStreamSynchronize",
+        "hipEventSynchronize",
+        "cudaFree",
+        "hipFree",
+        "cudaFreeHost",
+        "hipFreeHost",
+        "hipHostFree",
+        "cudaMemcpyDtoH",
+        "cudaMemcpy",
+        "hipMemcpyDtoH",
+        "hipMemcpy",
+    }
+)
+TIMING_GATED_MEMCPY_NAMES = frozenset(
+    {
+        "cudaMemcpyAsync",
+        "hipMemcpyAsync",
+        "hipMemcpyWithStream",
+        "cudaMemcpyWithStream",
+        "cudaMemcpy2DAsync",
+        "hipMemcpy2DAsync",
+    }
+)
+SYNC_CALL_NAMES = EXPLICIT_SYNC_NAMES | TIMING_GATED_MEMCPY_NAMES
+
+STREAM_WAIT_NAMES = frozenset(
+    {
+        "cudaStreamWaitEvent",
+        "hipStreamWaitEvent",
+        "cuStreamWaitEvent",
+    }
+)
+
+_LAUNCH_API_TOKENS = ("launchkernel", "graphlaunch", "launchcooperativekernel")
+
+_COMM_KERNEL_MARKERS = (
+    "nccl",
+    "rccl",
+    "cross_device_reduce",
+    "custom_all_reduce",
+    "allreduce",
+    "all_reduce",
+    "allgather",
+    "all_gather",
+    "reducescatter",
+    "reduce_scatter",
+    "alltoall",
+    "all_to_all",
+)
 
 _TENSOR_CORE_KERNEL_MARKERS = (
     "tensorop",
@@ -36,6 +99,7 @@ _TENSOR_CORE_KERNEL_MARKERS = (
     "wgmma",
     "gmma",
 )
+
 _SCALAR_SIMT_KERNEL_MARKERS = (
     "simt",
     "sgemm",
@@ -47,6 +111,27 @@ _SCALAR_SIMT_KERNEL_MARKERS = (
     "wgrad_alg0_engine",
     "dgrad2d_grouped_direct",
 )
+
+
+def is_comm_kernel_name(name: str) -> bool:
+    low = name.lower()
+    return any(m in low for m in _COMM_KERNEL_MARKERS)
+
+
+def is_launch_api_name(name: str) -> bool:
+    low = name.lower()
+    return any(tok in low for tok in _LAUNCH_API_TOKENS)
+
+
+def is_launch_runtime_name(name: str) -> bool:
+    """Return True for async kernel/memory launch runtime calls (excludes malloc/free/sync)."""
+    low = name.lower()
+    return (
+        "launch" in low
+        or "memcpyasync" in low
+        or "memsetasync" in low
+        or "graphlaunch" in low
+    )
 
 
 def is_main_dataloader_wait_name(name: str) -> bool:
@@ -76,7 +161,7 @@ def infer_main_pid(events: List[Dict[str, Any]]) -> Optional[str]:
             explicit_votes[pid] += 10
         elif name.startswith("ProfilerStep"):
             explicit_votes[pid] += 5
-        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
+        elif cat in RUNTIME_CATS:
             runtime_votes[pid] += 1
     if explicit_votes:
         return max(explicit_votes.items(), key=lambda x: x[1])[0]

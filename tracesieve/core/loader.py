@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..extractors.comm import is_comm_kernel_name
+from .kineto import GPU_CATS, RUNTIME_CATS, is_comm_kernel_name
 from ..schema import TraceCapabilities
 
 _STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")

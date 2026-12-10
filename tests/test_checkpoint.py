@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from tracesieve import analyze_trace
-from tracesieve.reporter import render_markdown_report
+from tracesieve.reporting import render_markdown_report
 
 
 def test_detects_periodic_checkpoint_saves_separately(tmp_path: Path) -> None:

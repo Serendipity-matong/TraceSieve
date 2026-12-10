@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tracesieve import analyze_trace
 from tracesieve.detectors.dataloader import DataLoaderStarvationDetector
-from tracesieve.reporter import render_markdown_report
+from tracesieve.reporting import render_markdown_report
 from tracesieve.schema import CriticalPathInfo, StepSummary, UnifiedTraceIR
 
 

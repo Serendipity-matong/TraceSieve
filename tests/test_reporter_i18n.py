@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from tracesieve.cli import main as cli_main
-from tracesieve.reporter import render_comparison_markdown, render_markdown_report
+from tracesieve.reporting import render_comparison_markdown, render_markdown_report
 from tracesieve.schema import (
     CheckpointProfile,
     CheckpointSaveRecord,

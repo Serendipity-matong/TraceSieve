@@ -18,51 +18,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import dedup_frames, is_wrapper_frame, normalize_frame_name
 from ..core.intervals import merge_intervals
-from ..extractors.comm import is_comm_kernel_name
+from ..core.kineto import (
+    EXPLICIT_SYNC_NAMES as _EXPLICIT_SYNC_NAMES,
+    GPU_CATS as _GPU_CATS,
+    RUNTIME_CATS as _RUNTIME_CATS,
+    STREAM_WAIT_NAMES as _STREAM_WAIT_NAMES,
+    SYNC_CALL_NAMES,
+    TIMING_GATED_MEMCPY_NAMES as _TIMING_GATED_MEMCPY_NAMES,
+    is_comm_kernel_name,
+    is_launch_api_name as _is_launch_api,
+)
 from ..schema import IdleGapRecord, StepSummary
-
-_RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime"})
-_GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
-
-_EXPLICIT_SYNC_NAMES = frozenset(
-    {
-        "cudaDeviceSynchronize",
-        "cudaStreamSynchronize",
-        "cudaEventSynchronize",
-        "hipDeviceSynchronize",
-        "hipStreamSynchronize",
-        "hipEventSynchronize",
-        "cudaFree",
-        "hipFree",
-        "cudaFreeHost",
-        "hipFreeHost",
-        "hipHostFree",
-        "cudaMemcpyDtoH",
-        "cudaMemcpy",
-        "hipMemcpyDtoH",
-        "hipMemcpy",
-    }
-)
-_TIMING_GATED_MEMCPY_NAMES = frozenset(
-    {
-        "cudaMemcpyAsync",
-        "hipMemcpyAsync",
-        "hipMemcpyWithStream",
-        "cudaMemcpyWithStream",
-        "cudaMemcpy2DAsync",
-        "hipMemcpy2DAsync",
-    }
-)
-SYNC_CALL_NAMES = _EXPLICIT_SYNC_NAMES | _TIMING_GATED_MEMCPY_NAMES
-
-_STREAM_WAIT_NAMES = frozenset(
-    {
-        "cudaStreamWaitEvent",
-        "hipStreamWaitEvent",
-        "cuStreamWaitEvent",
-    }
-)
-_LAUNCH_API_TOKENS = ("launchkernel", "graphlaunch", "launchcooperativekernel")
 
 
 @dataclass
@@ -72,11 +38,6 @@ class TimelineResult:
     step_summary: StepSummary = field(default_factory=StepSummary)
     gpu_busy_intervals: List[Tuple[float, float]] = field(default_factory=list)
     idle_gaps: List[IdleGapRecord] = field(default_factory=list)
-
-
-def _is_launch_api(name: str) -> bool:
-    low = name.lower()
-    return any(tok in low for tok in _LAUNCH_API_TOKENS)
 
 
 def _prepare_py_frames(

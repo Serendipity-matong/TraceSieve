@@ -8,8 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import normalize_frame_name
 from ..core.intervals import merge_intervals
+from ..core.kineto import infer_main_pid
 from ..schema import CheckpointProfile, CheckpointSaveRecord
-from .common import infer_main_pid
 
 _ACTIVATION_CKPT_EXCLUSIONS = (
     "utils/checkpoint.py",
