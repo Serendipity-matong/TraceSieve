@@ -120,34 +120,20 @@ def analyze_trace(
     )
 
     # Exact GPU-idle time during main-process DataLoader waits
-    if dl_intervals:
-        if tl_res.gpu_busy_intervals:
-            ir.dataloader_profile.main_gpu_idle_us = sum(
-                max(0.0, (e - s) - interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
-                for s, e in dl_intervals
-            )
-        elif ir.idle_gaps:
-            sorted_gaps = sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
-            ir.dataloader_profile.main_gpu_idle_us = sum(
-                interval_overlap_us(s, e, sorted_gaps) for s, e in dl_intervals
-            )
+    if dl_intervals and tl_res.gpu_busy_intervals:
+        ir.dataloader_profile.main_gpu_idle_us = sum(
+            max(0.0, (e - s) - interval_overlap_us(s, e, tl_res.gpu_busy_intervals))
+            for s, e in dl_intervals
+        )
 
     # Exact GPU-idle time during each model checkpoint save
-    if ir.checkpoint_profile.saves:
-        sorted_gaps = (
-            sorted((g.start_us, g.end_us) for g in ir.idle_gaps if g.dur_us > 0)
-            if not tl_res.gpu_busy_intervals and ir.idle_gaps
-            else []
-        )
+    if ir.checkpoint_profile.saves and tl_res.gpu_busy_intervals:
         total_ckpt_idle = 0.0
         for save in ir.checkpoint_profile.saves:
-            if tl_res.gpu_busy_intervals:
-                save.gpu_idle_us = max(
-                    0.0,
-                    save.dur_us - interval_overlap_us(save.start_us, save.end_us, tl_res.gpu_busy_intervals),
-                )
-            elif sorted_gaps:
-                save.gpu_idle_us = interval_overlap_us(save.start_us, save.end_us, sorted_gaps)
+            save.gpu_idle_us = max(
+                0.0,
+                save.dur_us - interval_overlap_us(save.start_us, save.end_us, tl_res.gpu_busy_intervals),
+            )
             total_ckpt_idle += save.gpu_idle_us
         ir.checkpoint_profile.total_gpu_idle_us = total_ckpt_idle
 

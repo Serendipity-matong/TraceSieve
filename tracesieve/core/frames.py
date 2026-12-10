@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import re
-from typing import Any, List
+from typing import List
 
 _ADDRESS_RE = re.compile(r"\s+at\s+0x[0-9a-fA-F]+|0x[0-9a-fA-F]{6,}")
 _NN_MODULE_IDX_RE = re.compile(r"^(nn\.Module:\s*.+?)_\d+$")
@@ -39,22 +38,3 @@ def dedup_frames(frames: List[str]) -> List[str]:
         if f and (not out or out[-1] != f):
             out.append(f)
     return out
-
-
-def shorten_call_stack(stack: Any, max_frames: int = 4) -> str:
-    """Normalize and shorten a raw Python call stack to its innermost frames."""
-    if isinstance(stack, str) and stack.strip().startswith("["):
-        try:
-            parsed = ast.literal_eval(stack)
-            if isinstance(parsed, (list, tuple)):
-                stack = parsed
-        except (ValueError, SyntaxError):
-            pass
-    if isinstance(stack, (list, tuple)):
-        parts = [normalize_frame_name(str(p)) for p in stack if str(p).strip()]
-    else:
-        parts = [normalize_frame_name(p) for p in str(stack).replace("\n", " -> ").split("->") if p.strip()]
-    parts = dedup_frames(parts)
-    if len(parts) <= max_frames:
-        return " -> ".join(parts)
-    return " -> ".join(parts[-max_frames:])

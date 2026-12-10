@@ -7,8 +7,7 @@ layer inversion.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
 RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime"})
@@ -143,31 +142,6 @@ def is_main_dataloader_wait_name(name: str) -> bool:
     if "enumerate(dataloader)" in low or (("dataloaderiter" in low) and "__next__" in low):
         return True
     return False
-
-
-def infer_main_pid(events: List[Dict[str, Any]]) -> Optional[str]:
-    """Identify the training main process PID (owns CUDA launches, ProfilerStep, or main dataloader wait)."""
-    explicit_votes: Dict[str, int] = defaultdict(int)
-    runtime_votes: Dict[str, int] = defaultdict(int)
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
-            continue
-        pid = str(ev.get("pid", ""))
-        if not pid:
-            continue
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        if cat in DL_TIMING_CATS and is_main_dataloader_wait_name(name):
-            explicit_votes[pid] += 10
-        elif name.startswith("ProfilerStep"):
-            explicit_votes[pid] += 5
-        elif cat in RUNTIME_CATS:
-            runtime_votes[pid] += 1
-    if explicit_votes:
-        return max(explicit_votes.items(), key=lambda x: x[1])[0]
-    if runtime_votes:
-        return max(runtime_votes.items(), key=lambda x: x[1])[0]
-    return None
 
 
 def classify_compute_kernel_path(kname: str) -> str:

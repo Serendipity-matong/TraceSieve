@@ -1,6 +1,6 @@
 """Shared core primitives: Kineto classification, interval geometry, call frames, and loading."""
 
-from .frames import dedup_frames, is_wrapper_frame, normalize_frame_name, shorten_call_stack
+from .frames import dedup_frames, is_wrapper_frame, normalize_frame_name
 from .intervals import interval_overlap_us, keep_outermost_intervals, merge_intervals, overlaps_any_span
 from .kineto import (
     DL_TIMING_CATS,
@@ -13,7 +13,6 @@ from .kineto import (
     classify_compute_kernel_path,
     format_shape,
     infer_bound_type,
-    infer_main_pid,
     is_comm_kernel_name,
     is_launch_api_name,
     is_launch_runtime_name,
@@ -58,7 +57,6 @@ __all__ = [
     "ensure_trace_index",
     "format_shape",
     "infer_bound_type",
-    "infer_main_pid",
     "interval_overlap_us",
     "is_comm_kernel_name",
     "is_launch_api_name",
@@ -73,5 +71,4 @@ __all__ = [
     "overlaps_any_span",
     "pick_steady_state_step",
     "probe_capabilities",
-    "shorten_call_stack",
 ]
