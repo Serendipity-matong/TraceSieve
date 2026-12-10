@@ -7,7 +7,8 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.intervals import keep_outermost_intervals
-from ..core.kineto import classify_compute_kernel_path, infer_main_pid
+from ..core.kineto import classify_compute_kernel_path
+from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import (
     ComputeDirectionProfile,
     ComputeFamilyProfile,
@@ -96,57 +97,49 @@ def _infer_kernel_direction(kname: str) -> str:
 
 
 def extract_compute_path_profile(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
     main_pid: Optional[str] = None,
 ) -> ComputePathProfile:
     """Scan all GPU kernels linked to compute ops and break down scalar/SIMT vs. Tensor Core vs. total GPU time."""
-    resolved_main = main_pid or infer_main_pid(events)
+    idx = ensure_trace_index(source)
+    resolved_main = main_pid or idx.main_pid
+
+    gpu_kernels = [
+        (g.name, g.dur, g.corr, g.ext_id)
+        for g in idx.gpu_events
+        if g.cat == "kernel" and g.dur > 0
+    ]
+    if not gpu_kernels:
+        return ComputePathProfile()
 
     scopes_by_tid: Dict[Tuple[str, str], List[Tuple[float, float, str, bool, bool]]] = defaultdict(list)
     launches_by_tid: Dict[Tuple[str, str], List[Tuple[float, int]]] = defaultdict(list)
     ext_id_context: Dict[int, Tuple[str, str]] = {}
-    gpu_kernels: List[Tuple[str, float, int, int]] = []
     compute_cpu_ops: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
 
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
+    for rt in idx.runtime_events:
+        if rt.dur <= 0 or rt.corr <= 0:
             continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
+        if resolved_main is not None and rt.pid and rt.pid != resolved_main:
             continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        pid = str(ev.get("pid", ""))
-        tid = str(ev.get("tid", ""))
-        args = ev.get("args") or {}
+        launches_by_tid[(rt.pid, rt.tid)].append((rt.ts, rt.corr))
 
-        if cat == "kernel":
-            corr = int(args.get("correlation", -1) or -1)
-            ext_id = int(args.get("External id", -1) or -1)
-            gpu_kernels.append((name, dur, corr, ext_id))
+    for op in idx.cpu_ops:
+        if op.dur <= 0:
             continue
-
-        if resolved_main is not None and pid and pid != resolved_main:
+        if resolved_main is not None and op.pid and op.pid != resolved_main:
             continue
+        is_bwd = _is_backward_name(op.name)
+        scopes_by_tid[(op.pid, op.tid)].append((op.ts, op.end, op.name, is_bwd, True))
+        if op.ext_id > 0:
+            ext_id_context[op.ext_id] = (op.name, "backward" if is_bwd else "forward")
 
-        if cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            if corr > 0:
-                launches_by_tid[(pid, tid)].append((ts, corr))
+    for sp in idx.host_spans:
+        if sp.dur <= 0 or sp.cat not in ("user_annotation", "python_function"):
             continue
-
-        if cat in ("cpu_op", "user_annotation", "python_function"):
-            is_bwd = _is_backward_name(name)
-            is_cpu_op = cat == "cpu_op"
-            scopes_by_tid[(pid, tid)].append((ts, end, name, is_bwd, is_cpu_op))
-            ext_id = int(args.get("External id", -1) or -1)
-            if ext_id > 0 and is_cpu_op:
-                ext_id_context[ext_id] = (name, "backward" if is_bwd else "forward")
-
-    if not gpu_kernels:
-        return ComputePathProfile()
+        if resolved_main is not None and sp.pid and sp.pid != resolved_main:
+            continue
+        scopes_by_tid[(sp.pid, sp.tid)].append((sp.ts, sp.end, sp.name, _is_backward_name(sp.name), False))
 
     corr_context: Dict[int, Tuple[str, str]] = {}
     for key, launches in launches_by_tid.items():

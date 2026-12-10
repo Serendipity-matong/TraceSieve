@@ -8,10 +8,9 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .kineto import GPU_CATS, RUNTIME_CATS, is_comm_kernel_name
+from .trace_index import TraceIndex, build_trace_index
 from ..schema import TraceCapabilities
 
-_STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
 _RANK_RE = re.compile(r"rank[_-]?(\d+)", re.IGNORECASE)
 _NON_TRACE_FILENAMES = frozenset(
     {
@@ -110,59 +109,29 @@ def load_raw_trace(filepath: str | Path) -> Dict[str, Any]:
         return json.load(f)
 
 
+def load_trace_index(
+    rank_files: Dict[int, str],
+    primary_rank: int,
+    raw_trace: Optional[Dict[str, Any]] = None,
+) -> Tuple[TraceIndex, Dict[str, Any]]:
+    """Load one rank's trace and build its single-pass `TraceIndex` + capabilities."""
+    data = raw_trace if raw_trace is not None else load_raw_trace(rank_files[primary_rank])
+    index = build_trace_index(
+        data.get("traceEvents", []),
+        num_ranks=len(rank_files),
+        rank_ids=sorted(rank_files.keys()),
+    )
+    return index, data
+
+
 def probe_capabilities(
     rank_files: Dict[int, str],
     primary_rank: int,
     raw_trace: Optional[Dict[str, Any]] = None,
 ) -> Tuple[TraceCapabilities, Dict[str, Any]]:
-    """Inspect trace capabilities so downstream analyzers and detectors degrade gracefully."""
-    data = raw_trace if raw_trace is not None else load_raw_trace(rank_files[primary_rank])
-    events = data.get("traceEvents", [])
-
-    steps = set()
-    has_gpu = False
-    has_shapes = False
-    has_py = False
-    has_nccl = False
-    has_sync = False
-
-    for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        args = ev.get("args") or {}
-
-        if cat in ("kernel", "gpu_memcpy", "gpu_memset"):
-            has_gpu = True
-            if cat == "kernel" and is_comm_kernel_name(name):
-                has_nccl = True
-        elif cat == "python_function":
-            has_py = True
-        elif cat in ("user_annotation", "cpu_op"):
-            if name.startswith("ProfilerStep"):
-                m = _STEP_RE.match(name)
-                if m:
-                    steps.add(int(m.group(1)))
-            if not has_shapes and "Input Dims" in args and args["Input Dims"]:
-                has_shapes = True
-        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime"):
-            if "Synchronize" in name:
-                has_sync = True
-
-    sorted_steps = sorted(steps)
-    caps = TraceCapabilities(
-        num_ranks=len(rank_files),
-        rank_ids=sorted(rank_files.keys()),
-        has_gpu_events=has_gpu,
-        has_profiler_steps=bool(sorted_steps),
-        profiler_steps=sorted_steps,
-        has_input_shapes=has_shapes,
-        has_python_stacks=has_py,
-        has_nccl_events=has_nccl,
-        has_cuda_sync_events=has_sync,
-    )
-    return caps, data
+    """Inspect trace capabilities via a single-pass `TraceIndex` scan."""
+    index, data = load_trace_index(rank_files, primary_rank, raw_trace=raw_trace)
+    return index.capabilities, data
 
 
 def pick_steady_state_step(steps: List[int], requested_step: Optional[int] = None) -> Tuple[Optional[int], int]:

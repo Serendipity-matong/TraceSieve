@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import normalize_frame_name
 from ..core.intervals import merge_intervals
-from ..core.kineto import infer_main_pid
+from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import CheckpointProfile, CheckpointSaveRecord
 
 _ACTIVATION_CKPT_EXCLUSIONS = (
@@ -60,52 +60,62 @@ def _is_io_write_op(name: str) -> bool:
 
 
 def extract_checkpoint_profile(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
     main_pid: Optional[str] = None,
 ) -> CheckpointProfile:
     """Detect synchronous model checkpoint save spans on the training main process."""
-    resolved_main = main_pid or infer_main_pid(events)
+    idx = ensure_trace_index(source)
+    resolved_main = main_pid or idx.main_pid
     candidates: List[Tuple[float, float, str]] = []
     step_spans: List[Tuple[int, float, float]] = []
     gpu_d2h_spans: List[Tuple[float, float]] = []
     cpu_d2h_spans: List[Tuple[float, float]] = []
     write_spans: List[Tuple[float, float]] = []
 
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
+    for g in idx.gpu_events:
+        if g.dur <= 0 or g.cat != "gpu_memcpy":
             continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
-            continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        pid = str(ev.get("pid", ""))
+        low = g.name.lower()
+        if "dtoh" in low or "d2h" in low:
+            gpu_d2h_spans.append((g.ts, g.end))
 
-        if cat == "gpu_memcpy":
-            low = name.lower()
-            if "dtoh" in low or "d2h" in low:
-                gpu_d2h_spans.append((ts, end))
+    for sp in idx.host_spans:
+        if sp.dur <= 0 or sp.cat not in ("python_function", "user_annotation"):
             continue
-
-        if resolved_main is not None and pid and pid != resolved_main:
+        if resolved_main is not None and sp.pid and sp.pid != resolved_main:
             continue
-
-        if cat in ("user_annotation", "cpu_op") and name.startswith("ProfilerStep#"):
-            m = _PROFILER_STEP_RE.match(name)
+        if sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep#"):
+            m = _PROFILER_STEP_RE.match(sp.name)
             if m:
-                step_spans.append((int(m.group(1)), ts, end))
+                step_spans.append((int(m.group(1)), sp.ts, sp.end))
+        if sp.dur >= 5_000.0 and _is_checkpoint_save_name(sp.name):
+            candidates.append((sp.ts, sp.end, normalize_frame_name(sp.name)))
+        if _is_io_write_op(sp.name):
+            write_spans.append((sp.ts, sp.end))
 
-        if cat in ("python_function", "user_annotation", "cpu_op"):
-            if dur >= 5_000.0 and _is_checkpoint_save_name(name):
-                candidates.append((ts, end, normalize_frame_name(name)))
-            if _is_io_write_op(name):
-                write_spans.append((ts, end))
-            elif cat == "cpu_op" and name.lower() in ("aten::_to_copy", "aten::to", "aten::copy_"):
-                cpu_d2h_spans.append((ts, end))
-        elif cat in ("cuda_runtime", "cuda_driver", "hip_runtime") and "memcpy" in name.lower():
-            cpu_d2h_spans.append((ts, end))
+    for op in idx.cpu_ops:
+        if op.dur <= 0:
+            continue
+        if resolved_main is not None and op.pid and op.pid != resolved_main:
+            continue
+        if op.name.startswith("ProfilerStep#"):
+            m = _PROFILER_STEP_RE.match(op.name)
+            if m:
+                step_spans.append((int(m.group(1)), op.ts, op.end))
+        if op.dur >= 5_000.0 and _is_checkpoint_save_name(op.name):
+            candidates.append((op.ts, op.end, normalize_frame_name(op.name)))
+        if _is_io_write_op(op.name):
+            write_spans.append((op.ts, op.end))
+        elif op.name.lower() in ("aten::_to_copy", "aten::to", "aten::copy_"):
+            cpu_d2h_spans.append((op.ts, op.end))
+
+    for rt in idx.runtime_events:
+        if rt.dur <= 0:
+            continue
+        if resolved_main is not None and rt.pid and rt.pid != resolved_main:
+            continue
+        if "memcpy" in rt.name.lower():
+            cpu_d2h_spans.append((rt.ts, rt.end))
 
     if not candidates:
         return CheckpointProfile()

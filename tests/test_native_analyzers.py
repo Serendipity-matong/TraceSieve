@@ -178,3 +178,63 @@ def test_native_critical_path_filters_hidden_stream_attributes_dl_and_sync_jump(
     assert 25.0 <= cp.bound_breakdown_pct.get("gpu_compute", 0.0) <= 35.0
     # Post-sync CPU work [14050, 20000] = ~30% of 20ms
     assert 25.0 <= cp.bound_breakdown_pct.get("cpu_bound", 0.0) <= 35.0
+
+
+def test_trace_index_single_pass_bucketing_and_layer_dag() -> None:
+    """TraceIndex must bucket Kineto events in one pass, and package imports must obey the 4-layer DAG."""
+    import ast
+    from pathlib import Path
+
+    from tracesieve.core.trace_index import build_trace_index
+
+    events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#2", "pid": 42, "tid": 1, "ts": 0.0, "dur": 1000.0},
+        {"ph": "X", "cat": "python_function", "name": "train.py(10): step", "pid": 42, "tid": 1, "ts": 10.0, "dur": 500.0},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 42, "tid": 1, "ts": 20.0, "dur": 40.0, "args": {"Input Dims": [[16, 32], [32, 64]]}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 42, "tid": 1, "ts": 25.0, "dur": 5.0, "args": {"correlation": 9}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 42, "tid": 1, "ts": 200.0, "dur": 50.0},
+        {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": 50.0, "dur": 100.0, "args": {"correlation": 9, "stream": 8}},
+    ]
+    idx = build_trace_index(events, num_ranks=2, rank_ids=[0, 1])
+    assert idx.main_pid == "42"
+    assert idx.capabilities.profiler_steps == [2]
+    assert idx.capabilities.has_gpu_events is True
+    assert idx.capabilities.has_input_shapes is True
+    assert idx.capabilities.has_python_stacks is True
+    assert idx.capabilities.has_nccl_events is True
+    assert idx.capabilities.has_cuda_sync_events is True
+    assert len(idx.gpu_events) == 1 and idx.gpu_events[0].is_comm is True
+    assert 9 in idx.runtime_by_corr
+    assert len(idx.cpu_ops) == 1 and idx.cpu_ops[0].shape_str == "[[16, 32], [32, 64]]"
+    assert len(idx.host_spans) == 2
+
+    # Verify strict 4-layer DAG across tracesieve/
+    pkg_root = Path(__file__).resolve().parent.parent / "tracesieve"
+    allowed = {
+        "schema": set(),
+        "core": {"core", "schema"},
+        "analyzers": {"core", "schema"},
+        "detectors": {"core", "schema", "detectors"},
+        "reporting": {"schema", "reporting"},
+        "engine": {"core", "analyzers", "detectors", "schema"},
+        "cli": {"engine", "reporting"},
+    }
+    violations = []
+    for path in sorted(pkg_root.rglob("*.py")):
+        rel = path.relative_to(pkg_root)
+        if rel.name == "__init__.py":
+            continue
+        layer = rel.parts[0] if len(rel.parts) > 1 else rel.stem
+        if layer not in allowed:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level >= 1:
+                target = (
+                    layer
+                    if (node.level == 1 and len(rel.parts) > 1)
+                    else (node.module or "").split(".")[0]
+                )
+                if target not in allowed[layer]:
+                    violations.append(f"{rel} ({layer}) -> {target}")
+    assert violations == [], f"Architecture layer violations: {violations}"

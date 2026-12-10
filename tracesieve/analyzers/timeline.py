@@ -20,14 +20,12 @@ from ..core.frames import dedup_frames, is_wrapper_frame, normalize_frame_name
 from ..core.intervals import merge_intervals
 from ..core.kineto import (
     EXPLICIT_SYNC_NAMES as _EXPLICIT_SYNC_NAMES,
-    GPU_CATS as _GPU_CATS,
-    RUNTIME_CATS as _RUNTIME_CATS,
     STREAM_WAIT_NAMES as _STREAM_WAIT_NAMES,
     SYNC_CALL_NAMES,
     TIMING_GATED_MEMCPY_NAMES as _TIMING_GATED_MEMCPY_NAMES,
-    is_comm_kernel_name,
     is_launch_api_name as _is_launch_api,
 )
+from ..core.trace_index import CpuOpEvent, HostSpanEvent, RuntimeEvent, TraceSource, ensure_trace_index
 from ..schema import IdleGapRecord, StepSummary
 
 
@@ -41,16 +39,16 @@ class TimelineResult:
 
 
 def _prepare_py_frames(
-    py_funcs: List[Dict[str, Any]],
-) -> List[Tuple[Any, Any, float, float, float, str, bool]]:
-    prepared: List[Tuple[Any, Any, float, float, float, str, bool]] = []
-    for pf in py_funcs:
-        clean_name = normalize_frame_name(str(pf.get("name", "")))
+    host_spans: List[HostSpanEvent],
+) -> List[Tuple[str, str, float, float, float, str, bool]]:
+    prepared: List[Tuple[str, str, float, float, float, str, bool]] = []
+    for sp in host_spans:
+        if sp.cat not in ("python_function", "user_annotation"):
+            continue
+        clean_name = normalize_frame_name(sp.name)
         if not clean_name or clean_name.startswith("ProfilerStep"):
             continue
-        pts = float(pf.get("ts", 0.0) or 0.0)
-        pdur = float(pf.get("dur", 0.0) or 0.0)
-        prepared.append((pf.get("pid"), pf.get("tid"), pts, pts + pdur, pdur, clean_name, is_wrapper_frame(clean_name)))
+        prepared.append((sp.pid, sp.tid, sp.ts, sp.end, sp.dur, clean_name, is_wrapper_frame(clean_name)))
     return prepared
 
 
@@ -76,22 +74,20 @@ def _pick_call_site(
 
 
 def _resolve_enclosing_py_sweep(
-    targets: List[Dict[str, Any]],
-    prepared_py: List[Tuple[Any, Any, float, float, float, str, bool]],
+    targets: List[RuntimeEvent],
+    prepared_py: List[Tuple[str, str, float, float, float, str, bool]],
 ) -> List[str]:
     results = ["<top-level>"] * len(targets)
     if not targets or not prepared_py:
         return results
 
-    py_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, bool]]] = defaultdict(list)
+    py_by_thread: Dict[Tuple[str, str], List[Tuple[float, float, float, str, bool]]] = defaultdict(list)
     for pid, tid, pts, pend, pdur, clean_name, is_wrap in prepared_py:
         py_by_thread[(pid, tid)].append((pts, pend, pdur, clean_name, is_wrap))
 
-    targets_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, int]]] = defaultdict(list)
+    targets_by_thread: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = defaultdict(list)
     for idx, ev in enumerate(targets):
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        targets_by_thread[(ev.get("pid"), ev.get("tid"))].append((ts, ts + dur, idx))
+        targets_by_thread[(ev.pid, ev.tid)].append((ev.ts, ev.end, idx))
 
     for tkey, t_list in targets_by_thread.items():
         p_list = py_by_thread.get(tkey)
@@ -116,24 +112,20 @@ def _resolve_enclosing_py_sweep(
 
 
 def _resolve_overlapping_ops_sweep(
-    targets: List[Dict[str, Any]],
-    cpu_ops: List[Dict[str, Any]],
+    targets: List[RuntimeEvent],
+    cpu_ops: List[CpuOpEvent],
 ) -> List[Optional[str]]:
     results: List[Optional[str]] = [None] * len(targets)
     if not targets or not cpu_ops:
         return results
 
-    ops_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str]]] = defaultdict(list)
+    ops_by_thread: Dict[Tuple[str, str], List[Tuple[float, float, float, str]]] = defaultdict(list)
     for op in cpu_ops:
-        ots = float(op.get("ts", 0.0) or 0.0)
-        odur = float(op.get("dur", 0.0) or 0.0)
-        ops_by_thread[(op.get("pid"), op.get("tid"))].append((ots, ots + odur, odur, str(op.get("name", ""))))
+        ops_by_thread[(op.pid, op.tid)].append((op.ts, op.end, op.dur, op.name))
 
-    targets_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, int]]] = defaultdict(list)
+    targets_by_thread: Dict[Tuple[str, str], List[Tuple[float, float, int]]] = defaultdict(list)
     for idx, ev in enumerate(targets):
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        targets_by_thread[(ev.get("pid"), ev.get("tid"))].append((ts, ts + dur, idx))
+        targets_by_thread[(ev.pid, ev.tid)].append((ev.ts, ev.end, idx))
 
     for tkey, t_list in targets_by_thread.items():
         c_list = ops_by_thread.get(tkey)
@@ -158,65 +150,42 @@ def _resolve_overlapping_ops_sweep(
 
 
 def analyze_timeline(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
     dataloader_intervals: Optional[List[Tuple[float, float]]] = None,
     rank: int = 0,
 ) -> TimelineResult:
     """Compute GPU timeline summary and fine-grained idle gap attribution in O(E log E)."""
+    idx = ensure_trace_index(source)
     res = TimelineResult(step_summary=StepSummary(rank=rank))
 
     gpu_comp_intervals: List[Tuple[float, float]] = []
     gpu_comm_intervals: List[Tuple[float, float]] = []
     gpu_mem_intervals: List[Tuple[float, float]] = []
-    # GPU events for gap->next_kernel correlation lookup: (ts, end, corr)
     gpu_start_corrs: List[Tuple[float, int]] = []
 
-    # Runtime launch map: corr -> (ts, end, name)
-    runtime_by_corr: Dict[int, Tuple[float, float, str]] = {}
-    sync_events: List[Dict[str, Any]] = []
+    for g in idx.gpu_events:
+        if g.dur <= 0:
+            continue
+        corr = g.corr if g.corr > 0 else g.ext_id
+        if corr > 0:
+            gpu_start_corrs.append((g.ts, corr))
+        if g.is_comm:
+            gpu_comm_intervals.append((g.ts, g.end))
+        elif g.cat in ("gpu_memcpy", "gpu_memset"):
+            gpu_mem_intervals.append((g.ts, g.end))
+        else:
+            gpu_comp_intervals.append((g.ts, g.end))
+
+    sync_events: List[RuntimeEvent] = []
     wait_rt_events: List[Tuple[float, float, str]] = []
     other_rt_events: List[Tuple[float, float, str]] = []
-    cpu_ops: List[Dict[str, Any]] = []
-    py_funcs: List[Dict[str, Any]] = []
-
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
-            continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur < 0:
-            continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        args = ev.get("args") or {}
-
-        if cat in _GPU_CATS:
-            if dur <= 0:
-                continue
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            if corr > 0:
-                gpu_start_corrs.append((ts, corr))
-            if cat == "kernel" and is_comm_kernel_name(name):
-                gpu_comm_intervals.append((ts, end))
-            elif cat in ("gpu_memcpy", "gpu_memset"):
-                gpu_mem_intervals.append((ts, end))
-            else:
-                gpu_comp_intervals.append((ts, end))
-        elif cat in _RUNTIME_CATS:
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            if corr > 0:
-                runtime_by_corr[corr] = (ts, end, name)
-            if name in SYNC_CALL_NAMES:
-                sync_events.append(ev)
-            elif name in _STREAM_WAIT_NAMES:
-                wait_rt_events.append((ts, end, name))
-            elif dur > 0 and not _is_launch_api(name):
-                other_rt_events.append((ts, end, name))
-        elif cat == "cpu_op":
-            cpu_ops.append(ev)
-        elif cat in ("python_function", "user_annotation"):
-            py_funcs.append(ev)
+    for rt in idx.runtime_events:
+        if rt.name in SYNC_CALL_NAMES:
+            sync_events.append(rt)
+        elif rt.name in _STREAM_WAIT_NAMES:
+            wait_rt_events.append((rt.ts, rt.end, rt.name))
+        elif rt.dur > 0 and not _is_launch_api(rt.name):
+            other_rt_events.append((rt.ts, rt.end, rt.name))
 
     all_gpu_intervals = merge_intervals(gpu_comp_intervals + gpu_comm_intervals + gpu_mem_intervals)
     if not all_gpu_intervals:
@@ -267,12 +236,12 @@ def analyze_timeline(
         res.idle_gaps = _classify_gaps_sweep(
             raw_gaps,
             gpu_start_corrs,
-            runtime_by_corr,
+            idx.runtime_by_corr,
             sync_events,
             wait_rt_events,
             other_rt_events,
-            cpu_ops,
-            py_funcs,
+            idx.cpu_ops,
+            idx.host_spans,
         )
     return res
 
@@ -281,26 +250,20 @@ def _classify_gaps_sweep(
     raw_gaps: List[Tuple[int, float, float]],
     gpu_start_corrs: List[Tuple[float, int]],
     runtime_by_corr: Dict[int, Tuple[float, float, str]],
-    sync_events: List[Dict[str, Any]],
+    sync_events: List[RuntimeEvent],
     wait_rt_events: List[Tuple[float, float, str]],
     other_rt_events: List[Tuple[float, float, str]],
-    cpu_ops: List[Dict[str, Any]],
-    py_funcs: List[Dict[str, Any]],
+    cpu_ops: List[CpuOpEvent],
+    host_spans: List[HostSpanEvent],
 ) -> List[IdleGapRecord]:
     """Classify all sorted, non-overlapping GPU idle gaps in O(G + E log E)."""
-    prepared_py = _prepare_py_frames(py_funcs)
+    prepared_py = _prepare_py_frames(host_spans)
     sync_py = _resolve_enclosing_py_sweep(sync_events, prepared_py)
     sync_op = _resolve_overlapping_ops_sweep(sync_events, cpu_ops)
 
     sorted_sync = sorted(
         (
-            (
-                float(se.get("ts", 0.0) or 0.0),
-                float(se.get("ts", 0.0) or 0.0) + float(se.get("dur", 0.0) or 0.0),
-                str(se.get("name", "")),
-                sync_op[i],
-                sync_py[i],
-            )
+            (se.ts, se.end, se.name, sync_op[i], sync_py[i])
             for i, se in enumerate(sync_events)
         ),
         key=lambda x: x[0],
@@ -310,15 +273,7 @@ def _classify_gaps_sweep(
         key=lambda x: (x[0], -x[2]),
     )
     sorted_ops = sorted(
-        (
-            (
-                float(op.get("ts", 0.0) or 0.0),
-                float(op.get("ts", 0.0) or 0.0) + float(op.get("dur", 0.0) or 0.0),
-                float(op.get("dur", 0.0) or 0.0),
-                str(op.get("name", "")),
-            )
-            for op in cpu_ops
-        ),
+        ((op.ts, op.end, op.dur, op.name) for op in cpu_ops),
         key=lambda x: x[0],
     )
     sorted_gpu_starts = sorted(gpu_start_corrs, key=lambda x: x[0])

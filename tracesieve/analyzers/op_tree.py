@@ -15,13 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.frames import is_wrapper_frame, normalize_frame_name
-from ..core.kineto import (
-    GPU_CATS as _GPU_CATS,
-    RUNTIME_CATS as _RUNTIME_CATS,
-    classify_compute_kernel_path,
-    format_shape,
-    infer_bound_type,
-)
+from ..core.kineto import classify_compute_kernel_path, infer_bound_type
+from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import KernelMatchStat, OpAggregateRecord
 
 
@@ -105,62 +100,49 @@ def _resolve_call_sites_sweep(
     return call_sites
 
 
-def build_op_tree(events: List[Dict[str, Any]]) -> OpTreeResult:
-    """Build native `(op_name, call_site)` GPU kernel aggregates from raw Kineto trace events."""
+def build_op_tree(source: TraceSource) -> OpTreeResult:
+    """Build native `(op_name, call_site)` GPU kernel aggregates from a `TraceIndex` or raw events."""
+    idx = ensure_trace_index(source)
+
     gpu_by_corr: Dict[int, List[Tuple[float, float, int, str]]] = defaultdict(list)
     gpu_by_ext: Dict[int, List[Tuple[float, float, int, str]]] = defaultdict(list)
-    # Runtime launches: (pid, tid, ts, end, dur, name, corr)
-    rt_launches_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, int]]] = defaultdict(list)
-    # CPU ops: (pid, tid, ts, end, dur, name, shape_str, ext_id)
-    cpu_ops: List[Tuple[Any, Any, float, float, float, str, str, int]] = []
-    # Python / module frames by thread: (ts, end, dur, clean_name, is_wrapper, is_module)
-    py_frames_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, bool, bool]]] = defaultdict(list)
-
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
-            continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur < 0:
-            continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        args = ev.get("args") or {}
-
-        if cat in _GPU_CATS:
-            corr = int(args.get("correlation", -1) or -1)
-            ext_id = int(args.get("External id", -1) or -1)
-            rec = (ts, dur, corr if corr > 0 else ext_id, name)
-            if corr > 0:
-                gpu_by_corr[corr].append(rec)
-            if ext_id > 0:
-                gpu_by_ext[ext_id].append(rec)
-        elif cat in _RUNTIME_CATS:
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            if corr > 0:
-                rt_launches_by_thread[(ev.get("pid"), ev.get("tid"))].append((ts, end, dur, name, corr))
-        elif cat == "cpu_op":
-            shape_str = format_shape(args.get("Input Dims"))
-            ext_id = int(args.get("External id", -1) or -1)
-            cpu_ops.append((ev.get("pid"), ev.get("tid"), ts, end, dur, name, shape_str, ext_id))
-        elif cat in ("python_function", "user_annotation"):
-            if cat == "python_function" or name.startswith("nn.Module:") or "loss" in name.lower():
-                clean_name = normalize_frame_name(name)
-                if clean_name and not clean_name.startswith("ProfilerStep"):
-                    py_frames_by_thread[(ev.get("pid"), ev.get("tid"))].append(
-                        (
-                            ts,
-                            end,
-                            dur,
-                            clean_name,
-                            is_wrapper_frame(clean_name),
-                            clean_name.startswith("nn.Module:"),
-                        )
-                    )
+    for g in idx.gpu_events:
+        rec = (g.ts, g.dur, g.corr if g.corr > 0 else g.ext_id, g.name)
+        if g.corr > 0:
+            gpu_by_corr[g.corr].append(rec)
+        if g.ext_id > 0:
+            gpu_by_ext[g.ext_id].append(rec)
 
     if not gpu_by_corr and not gpu_by_ext:
         return OpTreeResult()
+
+    rt_launches_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, int]]] = defaultdict(list)
+    for rt in idx.runtime_events:
+        if rt.corr > 0:
+            rt_launches_by_thread[(rt.pid, rt.tid)].append((rt.ts, rt.end, rt.dur, rt.name, rt.corr))
+
+    cpu_ops = [
+        (op.pid, op.tid, op.ts, op.end, op.dur, op.name, op.shape_str, op.ext_id)
+        for op in idx.cpu_ops
+    ]
+
+    py_frames_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, str, bool, bool]]] = defaultdict(list)
+    for sp in idx.host_spans:
+        if sp.cat not in ("python_function", "user_annotation"):
+            continue
+        if sp.cat == "python_function" or sp.name.startswith("nn.Module:") or "loss" in sp.name.lower():
+            clean_name = normalize_frame_name(sp.name)
+            if clean_name and not clean_name.startswith("ProfilerStep"):
+                py_frames_by_thread[(sp.pid, sp.tid)].append(
+                    (
+                        sp.ts,
+                        sp.end,
+                        sp.dur,
+                        clean_name,
+                        is_wrapper_frame(clean_name),
+                        clean_name.startswith("nn.Module:"),
+                    )
+                )
 
     # 1. Assign each runtime launch (that produced GPU work) to its INNERMOST enclosing cpu_op
     ops_by_thread: Dict[Tuple[Any, Any], List[Tuple[float, float, float, int]]] = defaultdict(list)

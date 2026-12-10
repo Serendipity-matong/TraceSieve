@@ -15,6 +15,7 @@ from ..core.frames import normalize_frame_name
 from ..core.intervals import merge_intervals
 from ..core.kineto import GPU_CATS as _GPU_CATS, is_comm_kernel_name
 from ..core.loader import load_raw_trace
+from ..core.trace_index import TraceIndex, TraceSource, ensure_trace_index
 from ..schema import KernelMatchStat, StragglerInfo
 
 
@@ -27,7 +28,7 @@ class DistributedResult:
 
 
 def _summarize_rank_gpu(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
 ) -> Tuple[Dict[str, float], Dict[str, List[float]]]:
     """Single-pass GPU timeline + per-collective kernel duration list for one rank."""
     comp_iv: List[Tuple[float, float]] = []
@@ -35,25 +36,37 @@ def _summarize_rank_gpu(
     mem_iv: List[Tuple[float, float]] = []
     comm_durs_by_name: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
 
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
-            continue
-        cat = str(ev.get("cat", "")).lower()
-        if cat not in _GPU_CATS:
-            continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
-            continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        name = str(ev.get("name", ""))
-        if cat == "kernel" and is_comm_kernel_name(name):
-            comm_iv.append((ts, end))
-            comm_durs_by_name[normalize_frame_name(name)].append((ts, dur))
-        elif cat in ("gpu_memcpy", "gpu_memset"):
-            mem_iv.append((ts, end))
-        else:
-            comp_iv.append((ts, end))
+    if isinstance(source, TraceIndex):
+        for g in source.gpu_events:
+            if g.dur <= 0:
+                continue
+            if g.is_comm:
+                comm_iv.append((g.ts, g.end))
+                comm_durs_by_name[normalize_frame_name(g.name)].append((g.ts, g.dur))
+            elif g.cat in ("gpu_memcpy", "gpu_memset"):
+                mem_iv.append((g.ts, g.end))
+            else:
+                comp_iv.append((g.ts, g.end))
+    else:
+        for ev in source:
+            if not isinstance(ev, dict) or ev.get("ph") != "X":
+                continue
+            cat = str(ev.get("cat", "")).lower()
+            if cat not in _GPU_CATS:
+                continue
+            dur = float(ev.get("dur", 0.0) or 0.0)
+            if dur <= 0:
+                continue
+            ts = float(ev.get("ts", 0.0) or 0.0)
+            end = ts + dur
+            name = str(ev.get("name", ""))
+            if cat == "kernel" and is_comm_kernel_name(name):
+                comm_iv.append((ts, end))
+                comm_durs_by_name[normalize_frame_name(name)].append((ts, dur))
+            elif cat in ("gpu_memcpy", "gpu_memset"):
+                mem_iv.append((ts, end))
+            else:
+                comp_iv.append((ts, end))
 
     all_busy = merge_intervals(comp_iv + comm_iv + mem_iv)
     if not all_busy:
@@ -89,7 +102,7 @@ def _summarize_rank_gpu(
 
 def analyze_distributed(
     rank_files: Dict[int, str],
-    preloaded_events: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    preloaded_events: Optional[Dict[int, TraceSource]] = None,
 ) -> DistributedResult:
     """Analyze multi-rank stragglers, comm-comp overlap, and clock-offset-proof collective skew."""
     res = DistributedResult()
@@ -160,25 +173,18 @@ def analyze_distributed(
     return res
 
 
-def extract_comm_kernels(events: List[Dict[str, Any]]) -> Tuple[int, List[KernelMatchStat]]:
+def extract_comm_kernels(source: TraceSource) -> Tuple[int, List[KernelMatchStat]]:
     """Aggregate GPU collective communication kernels on the analyzed rank."""
+    idx = ensure_trace_index(source)
     by_name: Dict[str, List[float]] = defaultdict(lambda: [0.0, 0.0])
     total_count = 0
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
+    for g in idx.gpu_events:
+        if not g.is_comm or g.dur <= 0 or not g.name:
             continue
-        if str(ev.get("cat", "")).lower() != "kernel":
-            continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
-            continue
-        name = str(ev.get("name", ""))
-        if not name or not is_comm_kernel_name(name):
-            continue
-        clean = normalize_frame_name(name)
+        clean = normalize_frame_name(g.name)
         entry = by_name[clean]
         entry[0] += 1.0
-        entry[1] += dur
+        entry[1] += g.dur
         total_count += 1
 
     if not by_name:

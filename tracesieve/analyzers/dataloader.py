@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.frames import dedup_frames, normalize_frame_name
 from ..core.intervals import keep_outermost_intervals, merge_intervals
-from ..core.kineto import DL_TIMING_CATS, infer_main_pid, is_main_dataloader_wait_name
+from ..core.kineto import DL_TIMING_CATS, is_main_dataloader_wait_name
+from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import DataLoaderProfile, WorkerBatchRecord
 
 _WORKER_EVENT_CATS = DL_TIMING_CATS | frozenset({"cpu_op", "python_function"})
@@ -216,11 +217,12 @@ def _compute_batch_self_time_and_chain(
 
 
 def extract_dataloader_profile(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
     main_pid: Optional[str] = None,
 ) -> Tuple[DataLoaderProfile, List[Tuple[float, float]]]:
     """Separate main-process DataLoader waits from worker-side fetch / get_data_info / collate timings."""
-    resolved_main = main_pid or infer_main_pid(events)
+    idx = ensure_trace_index(source)
+    resolved_main = main_pid or idx.main_pid
     profile = DataLoaderProfile(main_pid=resolved_main)
 
     main_explicit_by_batch: Dict[int, Tuple[float, float]] = {}
@@ -234,22 +236,7 @@ def extract_dataloader_profile(
     worker_pids_set: Set[str] = set()
     per_pid_inner_events: Dict[str, List[Tuple[str, float, float, str]]] = defaultdict(list)
 
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
-            continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
-            continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        pid = str(ev.get("pid", ""))
-        tid = str(ev.get("tid", ""))
-
-        if cat not in _WORKER_EVENT_CATS:
-            continue
-
+    def _visit_host_event(pid: str, tid: str, ts: float, end: float, cat: str, name: str) -> None:
         if cat in DL_TIMING_CATS and is_main_dataloader_wait_name(name):
             low = name.lower()
             is_explicit_main = "main dataloader wait" in low or "main_dataloader_wait" in low
@@ -261,10 +248,10 @@ def extract_dataloader_profile(
                         main_explicit_by_batch[batch_id] = (ts, end)
                 else:
                     main_explicit_unbatched.append((ts, end))
-                continue
+                return
             if resolved_main is None or not pid or pid == resolved_main:
                 main_fallback_next.append((ts, end))
-                continue
+                return
 
         if _is_worker_fetch_name(name):
             worker_pids_set.add(pid)
@@ -276,7 +263,7 @@ def extract_dataloader_profile(
                     worker_fetches_by_batch[key] = (ts, end, tid)
             else:
                 worker_fetches_unbatched.append((pid, tid, ts, end))
-            continue
+            return
 
         is_worker_pid = resolved_main is None or pid != resolved_main
         if _is_get_data_info_name(name):
@@ -284,19 +271,26 @@ def extract_dataloader_profile(
                 worker_pids_set.add(pid)
             worker_get_data_info[pid].append((ts, end, tid))
             per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
-            continue
+            return
 
         if _is_collate_name(name):
             if is_worker_pid:
                 worker_pids_set.add(pid)
             worker_collate[pid].append((ts, end))
             per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
-            continue
+            return
 
         if is_worker_pid:
             clean = normalize_frame_name(name)
             if clean:
                 per_pid_inner_events[pid].append((tid, ts, end, clean))
+
+    for sp in idx.host_spans:
+        if sp.dur > 0:
+            _visit_host_event(sp.pid, sp.tid, sp.ts, sp.end, sp.cat, sp.name)
+    for op in idx.cpu_ops:
+        if op.dur > 0:
+            _visit_host_event(op.pid, op.tid, op.ts, op.end, "cpu_op", op.name)
 
     if main_explicit_by_batch or main_explicit_unbatched:
         main_spans: List[Tuple[float, float]] = list(main_explicit_by_batch.values())

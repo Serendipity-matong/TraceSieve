@@ -17,8 +17,7 @@ from .analyzers import (
     extract_dataloader_profile,
 )
 from .core.intervals import interval_overlap_us
-from .core.kineto import infer_main_pid
-from .core.loader import discover_trace_files, pick_steady_state_step, probe_capabilities
+from .core.loader import discover_trace_files, load_trace_index, pick_steady_state_step
 from .detectors import DEFAULT_DETECTORS, BaseDetector
 from .schema import (
     ComparisonMetricDiff,
@@ -44,12 +43,11 @@ def analyze_trace(
     rank_files = discover_trace_files(trace_path)
     primary_rank = rank if (rank is not None and rank in rank_files) else sorted(rank_files.keys())[0]
 
-    caps, raw_trace = probe_capabilities(rank_files, primary_rank)
-    primary_events = raw_trace.get("traceEvents", [])
+    primary_index, _ = load_trace_index(rank_files, primary_rank)
 
     # 1. Multi-rank macro analysis (straggler detection, comm-comp overlap, collective skew)
     dist_res = (
-        analyze_distributed(rank_files, preloaded_events={primary_rank: primary_events})
+        analyze_distributed(rank_files, preloaded_events={primary_rank: primary_index})
         if len(rank_files) > 1
         else None
     )
@@ -62,33 +60,32 @@ def analyze_trace(
             focus_rank = cand
 
     if focus_rank == primary_rank:
-        focus_caps, focus_raw = caps, raw_trace
+        focus_index = primary_index
     else:
-        focus_caps, focus_raw = probe_capabilities(rank_files, focus_rank)
+        focus_index, _ = load_trace_index(rank_files, focus_rank)
 
-    focus_events = focus_raw.get("traceEvents", [])
+    focus_caps = focus_index.capabilities
     chosen_step, chosen_step_idx = pick_steady_state_step(focus_caps.profiler_steps, step)
 
-    # 2. Native single-rank analyzers (all sharing one parsed event list)
-    main_pid = infer_main_pid(focus_events)
-    dl_profile, dl_intervals = extract_dataloader_profile(focus_events, main_pid=main_pid)
-    resolved_main_pid = dl_profile.main_pid or main_pid
-    ckpt_profile = extract_checkpoint_profile(focus_events, main_pid=resolved_main_pid)
-    compute_profile = extract_compute_path_profile(focus_events, main_pid=resolved_main_pid)
-    comm_count, top_comm_kernels = extract_comm_kernels(focus_events)
+    # 2. Native single-rank analyzers (all consuming the single-pass TraceIndex)
+    dl_profile, dl_intervals = extract_dataloader_profile(focus_index)
+    resolved_main_pid = dl_profile.main_pid or focus_index.main_pid
+    ckpt_profile = extract_checkpoint_profile(focus_index, main_pid=resolved_main_pid)
+    compute_profile = extract_compute_path_profile(focus_index, main_pid=resolved_main_pid)
+    comm_count, top_comm_kernels = extract_comm_kernels(focus_index)
 
     tl_res = analyze_timeline(
-        focus_events,
+        focus_index,
         dataloader_intervals=dl_intervals,
         rank=focus_rank,
     )
     tl_res.step_summary.step_id = chosen_step
-    op_res = build_op_tree(focus_events)
+    op_res = build_op_tree(focus_index)
 
     # 3. Native step-scoped causal Critical Path DAG
     cp_res = (
         analyze_critical_path(
-            focus_events,
+            focus_index,
             rank=focus_rank,
             annotation=annotation,
             instance_id=chosen_step_idx,

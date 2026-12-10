@@ -22,15 +22,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.intervals import keep_outermost_intervals, merge_intervals
 from ..core.kineto import (
-    GPU_CATS as _GPU_CATS,
-    RUNTIME_CATS as _RUNTIME_CATS,
     SYNC_CALL_NAMES,
     TIMING_GATED_MEMCPY_NAMES as _TIMING_GATED_MEMCPY_NAMES,
-    infer_main_pid,
-    is_comm_kernel_name,
     is_launch_runtime_name as _is_launch_runtime_name,
     is_main_dataloader_wait_name,
 )
+from ..core.trace_index import TraceIndex, TraceSource, ensure_trace_index
 from ..schema import CriticalPathInfo
 
 
@@ -55,37 +52,37 @@ class _GpuEv:
 
 
 def _find_annotation_windows(
-    events: List[Dict[str, Any]],
+    idx: TraceIndex,
     annotation: str,
     main_pid: Optional[str],
-) -> List[Tuple[float, float, Any, Any]]:
+) -> List[Tuple[float, float, str, str]]:
     """Return sorted list of `(ts, end, pid, tid)` for matching annotation instances."""
-    matches: List[Tuple[float, float, Any, Any]] = []
+    matches: List[Tuple[float, float, str, str]] = []
     is_step = annotation == "ProfilerStep"
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
+    for sp in idx.host_spans:
+        if sp.cat != "user_annotation" or sp.dur <= 0:
             continue
-        cat = str(ev.get("cat", "")).lower()
-        if cat not in ("user_annotation", "cpu_op"):
+        if main_pid is not None and sp.pid and sp.pid != main_pid:
             continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
-            continue
-        pid = str(ev.get("pid", ""))
-        if main_pid is not None and pid and pid != main_pid:
-            continue
-        name = str(ev.get("name", ""))
         if is_step:
-            if not name.startswith("ProfilerStep"):
+            if not sp.name.startswith("ProfilerStep"):
                 continue
-        else:
-            if annotation not in name:
+        elif annotation not in sp.name:
+            continue
+        matches.append((sp.ts, sp.end, sp.pid, sp.tid))
+    for op in idx.cpu_ops:
+        if op.dur <= 0:
+            continue
+        if main_pid is not None and op.pid and op.pid != main_pid:
+            continue
+        if is_step:
+            if not op.name.startswith("ProfilerStep"):
                 continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        matches.append((ts, ts + dur, ev.get("pid"), ev.get("tid")))
+        elif annotation not in op.name:
+            continue
+        matches.append((op.ts, op.end, op.pid, op.tid))
     matches.sort(key=lambda x: (x[0], -(x[1] - x[0])))
-    # Drop nested duplicate annotations
-    kept: List[Tuple[float, float, Any, Any]] = []
+    kept: List[Tuple[float, float, str, str]] = []
     for m in matches:
         if kept and m[0] >= kept[-1][0] and m[1] <= kept[-1][1]:
             continue
@@ -138,20 +135,21 @@ def _overlap_sorted(start: float, end: float, intervals: List[Tuple[float, float
 
 
 def analyze_critical_path(
-    events: List[Dict[str, Any]],
+    source: TraceSource,
     rank: int = 0,
     annotation: Optional[str] = None,
     instance_id: int = 0,
     main_pid: Optional[str] = None,
 ) -> CriticalPathResult:
     """Reconstruct the causal critical path over a target step/annotation window."""
+    idx = ensure_trace_index(source)
     res = CriticalPathResult()
     cp = res.critical_path
     cp.rank = rank
 
-    resolved_main = main_pid or infer_main_pid(events)
+    resolved_main = main_pid or idx.main_pid
     target_ann = annotation or "ProfilerStep"
-    windows = _find_annotation_windows(events, target_ann, resolved_main)
+    windows = _find_annotation_windows(idx, target_ann, resolved_main)
     if not windows:
         cp.notes.append(f"No '{target_ann}' annotation found; skipping step-scoped critical path.")
         return res
@@ -161,65 +159,55 @@ def analyze_critical_path(
     cp.step_annotation = target_ann
     cp.step_instance_id = chosen_idx
 
-    # Collect runtime launches, sync calls, DataLoader spans, and GPU events relevant to [win_start, win_end]
     rt_by_corr: Dict[int, Tuple[float, float, str]] = {}
     launch_spans_raw: List[Tuple[float, float]] = []
     sync_calls: List[Tuple[float, float, str]] = []
     dl_spans_raw: List[Tuple[float, float]] = []
-    all_gpu_raw: List[Tuple[float, float, Any, int, str]] = []
 
-    for ev in events:
-        if not isinstance(ev, dict) or ev.get("ph") != "X":
+    for rt in idx.runtime_events:
+        if rt.dur <= 0:
             continue
-        dur = float(ev.get("dur", 0.0) or 0.0)
-        if dur <= 0:
+        if win_pid and rt.pid != win_pid:
             continue
-        ts = float(ev.get("ts", 0.0) or 0.0)
-        end = ts + dur
-        cat = str(ev.get("cat", "")).lower()
-        name = str(ev.get("name", ""))
-        args = ev.get("args") or {}
-
-        if cat in _GPU_CATS:
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            stream = args.get("stream", ev.get("tid", 0))
-            if cat == "kernel" and is_comm_kernel_name(name):
-                btype = "gpu_communication"
-            elif cat in ("gpu_memcpy", "gpu_memset"):
-                btype = "gpu_memcpy"
-            else:
-                btype = "gpu_compute"
-            all_gpu_raw.append((ts, end, stream, corr, btype))
+        if win_tid and rt.tid != win_tid:
             continue
-
-        # Filter host events to the annotation's process/thread and window
-        if win_pid is not None and ev.get("pid") != win_pid:
+        if rt.end < win_start or rt.ts > win_end:
             continue
-        if end < win_start or ts > win_end:
-            continue
-
-        if cat in _RUNTIME_CATS:
-            if win_tid is not None and ev.get("tid") != win_tid:
+        if rt.corr > 0:
+            rt_by_corr[rt.corr] = (rt.ts, rt.end, rt.name)
+        if _is_launch_runtime_name(rt.name):
+            launch_spans_raw.append((max(win_start, rt.ts), min(win_end, rt.end)))
+        if rt.name in SYNC_CALL_NAMES:
+            if rt.name in _TIMING_GATED_MEMCPY_NAMES and rt.dur < 50.0:
                 continue
-            corr = int(args.get("correlation", args.get("External id", -1)) or -1)
-            if corr > 0:
-                rt_by_corr[corr] = (ts, end, name)
-            if _is_launch_runtime_name(name):
-                launch_spans_raw.append((max(win_start, ts), min(win_end, end)))
-            if name in SYNC_CALL_NAMES:
-                if name in _TIMING_GATED_MEMCPY_NAMES and dur < 50.0:
-                    continue
-                sync_calls.append((max(win_start, ts), min(win_end, end), name))
-        elif cat in ("user_annotation", "dataloader_timing") and is_main_dataloader_wait_name(name):
-            dl_spans_raw.append((max(win_start, ts), min(win_end, end)))
+            sync_calls.append((max(win_start, rt.ts), min(win_end, rt.end), rt.name))
+
+    for sp in idx.host_spans:
+        if sp.dur <= 0 or sp.cat not in ("user_annotation", "dataloader_timing"):
+            continue
+        if win_pid and sp.pid != win_pid:
+            continue
+        if sp.end < win_start or sp.ts > win_end:
+            continue
+        if is_main_dataloader_wait_name(sp.name):
+            dl_spans_raw.append((max(win_start, sp.ts), min(win_end, sp.end)))
 
     # Keep GPU events launched during this window OR executing inside this window
     win_gpu: List[_GpuEv] = []
-    for ts, end, stream, corr, btype in all_gpu_raw:
+    for g in idx.gpu_events:
+        if g.dur <= 0:
+            continue
+        corr = g.corr if g.corr > 0 else g.ext_id
         launched_in_win = corr > 0 and corr in rt_by_corr
-        overlaps_win = end > win_start and ts < win_end
+        overlaps_win = g.end > win_start and g.ts < win_end
         if launched_in_win or overlaps_win:
-            win_gpu.append(_GpuEv(idx=0, ts=ts, end=end, dur=end - ts, stream=stream, corr=corr, bound_by=btype))
+            if g.is_comm:
+                btype = "gpu_communication"
+            elif g.cat in ("gpu_memcpy", "gpu_memset"):
+                btype = "gpu_memcpy"
+            else:
+                btype = "gpu_compute"
+            win_gpu.append(_GpuEv(idx=0, ts=g.ts, end=g.end, dur=g.dur, stream=g.stream, corr=corr, bound_by=btype))
 
     win_gpu.sort(key=lambda g: (g.ts, g.end))
     for i, g in enumerate(win_gpu):
