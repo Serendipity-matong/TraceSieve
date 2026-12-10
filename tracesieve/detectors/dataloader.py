@@ -75,11 +75,16 @@ class DataLoaderStarvationDetector(BaseDetector):
             evidence["main_wait_batch_ids"] = dl.main_wait_batch_ids[:10]
 
         if dl.worker_batch_count > 0:
+            has_io = (dl.slowest_batch is not None and dl.slowest_batch.io_read_us > 0) or any(
+                op.get("is_io_read") for op in dl.top_worker_inner_ops
+            )
             evidence["worker_count"] = len(dl.worker_pids)
             evidence["worker_fetch_range_ms"] = [
                 round(dl.worker_fetch_min_us / 1000.0, 2),
                 round(dl.worker_fetch_max_us / 1000.0, 2),
             ]
+            evidence["has_io_read"] = has_io
+            evidence["get_data_info_share_max_pct"] = dl.get_data_info_share_max_pct
             recs = _worker_aware_recommendations(dl)
         else:
             evidence["visibility_note"] = (
@@ -211,9 +216,10 @@ class DataLoaderStarvationDetector(BaseDetector):
             ),
             evidence={
                 "main_pid": dl.main_pid,
+                "main_starved": main_starved,
                 "main_wait_count": dl.main_wait_count,
                 "main_wait_ms": round(dl.main_wait_us / 1000.0, 2),
-                "main_gpu_idle_ms": round((dl.main_gpu_idle_us or 0.0) / 1000.0, 2),
+                "main_gpu_idle_ms": round(dl.main_gpu_idle_us / 1000.0, 2) if dl.main_gpu_idle_us is not None else None,
                 "worker_count": len(dl.worker_pids),
                 "worker_pids": dl.worker_pids,
                 "worker_batch_count": dl.worker_batch_count,

@@ -381,31 +381,47 @@ def render_comparison_markdown(comp: ComparisonReport, lang: str = "en") -> str:
     for m in comp.metric_diffs:
         sign = "+" if m.delta > 0 else ""
         metric_label = METRIC_LABELS_ZH.get(m.metric, m.metric) if is_zh else m.metric
-        lines.append(
-            f"| {metric_label} | `{m.baseline:.2f} {m.unit}` | `{m.candidate:.2f} {m.unit}` "
-            f"| `{sign}{m.delta:.2f} {m.unit}` | `{sign}{m.delta_pct:.1f}%` |"
-        )
+        if m.unit == "count":
+            unit_lbl = "次" if is_zh else "count"
+            b_str = f"{int(round(m.baseline))} {unit_lbl}"
+            c_str = f"{int(round(m.candidate))} {unit_lbl}"
+            d_str = f"{sign}{int(round(m.delta))} {unit_lbl}"
+        else:
+            b_str = f"{m.baseline:.2f} {m.unit}"
+            c_str = f"{m.candidate:.2f} {m.unit}"
+            d_str = f"{sign}{m.delta:.2f} {m.unit}"
+        pct_str = "N/A" if (m.baseline == 0 and m.delta != 0) else f"{sign}{m.delta_pct:.1f}%"
+        lines.append(f"| {metric_label} | `{b_str}` | `{c_str}` | `{d_str}` | `{pct_str}` |")
+
     if is_zh:
+        def _fmt_cats_zh(cats: List[str]) -> str:
+            if not cats:
+                return "无"
+            return "、".join(f"{CATEGORY_LABELS_ZH.get(c, c)} (`{c}`)" for c in cats)
+
         lines.extend(
             [
                 "",
                 "## 2. 瓶颈状态变化",
                 "",
-                f"- **已消除瓶颈**：`{comp.resolved_categories or ['无']}`",
-                f"- **仍存在瓶颈**：`{comp.remaining_categories or ['无']}`",
-                f"- **新引入瓶颈**：`{comp.new_categories or ['无']}`",
+                f"- **已消除瓶颈**：{_fmt_cats_zh(comp.resolved_categories)}",
+                f"- **仍存在瓶颈**：{_fmt_cats_zh(comp.remaining_categories)}",
+                f"- **新引入瓶颈**：{_fmt_cats_zh(comp.new_categories)}",
                 "",
             ]
         )
     else:
+        def _fmt_cats_en(cats: List[str]) -> str:
+            return ", ".join(f"`{c}`" for c in cats) if cats else "None"
+
         lines.extend(
             [
                 "",
                 "## 2. Bottleneck Status Transition",
                 "",
-                f"- **Resolved Bottlenecks**: `{comp.resolved_categories or ['None']}`",
-                f"- **Remaining Bottlenecks**: `{comp.remaining_categories or ['None']}`",
-                f"- **Newly Introduced Bottlenecks**: `{comp.new_categories or ['None']}`",
+                f"- **Resolved Bottlenecks**: {_fmt_cats_en(comp.resolved_categories)}",
+                f"- **Remaining Bottlenecks**: {_fmt_cats_en(comp.remaining_categories)}",
+                f"- **Newly Introduced Bottlenecks**: {_fmt_cats_en(comp.new_categories)}",
                 "",
             ]
         )

@@ -354,3 +354,136 @@ def test_cli_lang_zh_analyze_and_diff(tmp_path: Path) -> None:
     assert "# TraceSieve A/B 性能对比报告" in diff_txt
     assert "总分析窗口耗时" in diff_txt
     assert "已消除瓶颈" in diff_txt
+
+
+def test_batch5_i18n_safety_structured_evidence_and_comparison_formatting() -> None:
+    """Verify Batch 5 fixes: safe .get() lookups, structured evidence, None preservation, and comparison N/A/count formatting."""
+    from tracesieve.reporting.i18n import localize_finding
+
+    # 1. Partial evidence dicts + None gdi_range must not raise KeyError/TypeError
+    f_scalar = Finding(
+        id="SCALAR_1",
+        category="SCALAR_COMPUTE_PATH",
+        title="partial",
+        severity=Severity.P1,
+        estimated_step_gain_ms=5.0,
+        summary="s",
+        evidence={"compute_family": "gemm", "forward": {"scalar_simt_kernel_count": 3}},
+        root_cause="r",
+    )
+    t_s, sum_s, *_ = localize_finding(f_scalar, "zh")
+    assert "`gemm`" in t_s and "3 次" in sum_s
+
+    f_dl_worker = Finding(
+        id="DLW_1",
+        category="DATALOADER_WORKER_BOTTLENECK",
+        title="自定义中文标题",  # deliberately lacks English "main-thread fetch fast"
+        severity=Severity.P2,
+        estimated_step_gain_ms=0.0,
+        summary="s",
+        evidence={
+            "main_starved": False,
+            "main_wait_count": 2,
+            "main_wait_ms": 0.5,
+            "main_gpu_idle_ms": None,
+            "get_data_info_share_pct_range": None,
+            "worker_count": 4,
+            "worker_batch_count": 4,
+            "worker_fetch_min_s": 1.0,
+            "worker_fetch_median_s": 1.2,
+            "worker_fetch_max_s": 1.5,
+        },
+        root_cause="r",
+    )
+    t_w, sum_w, *_ = localize_finding(f_dl_worker, "zh")
+    assert "主线程取数很快" in t_w
+    assert "实际 GPU 空闲重叠" not in sum_w
+
+    # 2. DATALOADER_STARVATION with workers but no IO / low get_data_info must NOT recommend LMDB/NVMe
+    f_dl_cpu = Finding(
+        id="DL_1",
+        category="DATALOADER_STARVATION",
+        title="t",
+        severity=Severity.P1,
+        estimated_step_gain_ms=10.0,
+        summary="s",
+        evidence={
+            "main_wait_count": 2,
+            "main_wait_ms": 12.0,
+            "gpu_starved_ms": 12.0,
+            "window_share_pct": 15.0,
+            "worker_count": 4,
+            "has_io_read": False,
+            "get_data_info_share_max_pct": 10.0,
+        },
+        root_cause="r",
+    )
+    _, _, _, recs_dl, _ = localize_finding(f_dl_cpu, "zh")
+    assert not any("LMDB" in r or "NVMe" in r for r in recs_dl)
+
+    # 3. STRAGGLER_COMM & ROOFLINE_OP read structured pct / overlap / launches / CP root cause
+    f_comm = Finding(
+        id="STRAGGLER_COMM_1",
+        category="STRAGGLER_COMM",
+        title="custom title",
+        severity=Severity.P0,
+        estimated_step_gain_ms=15.0,
+        summary="s",
+        evidence={
+            "exposed_comm_ms": 30.0,
+            "exposed_comm_pct": 25.0,
+            "comm_comp_overlap_pct": 42.5,
+            "top_comm_kernels": [{"kernel_name": "nccl_allreduce"}],
+        },
+        root_cause="r",
+    )
+    t_c, sum_c, *_ = localize_finding(f_comm, "zh")
+    assert "25.0%" in t_c
+    assert "42.5%" in sum_c
+    assert "nccl_allreduce" in sum_c
+
+    f_roof = Finding(
+        id="ROOFLINE_OP_1",
+        category="ROOFLINE_OP",
+        title="custom title",
+        severity=Severity.P1,
+        estimated_step_gain_ms=8.0,
+        critical_path_backed=True,
+        summary="s",
+        evidence={
+            "op_name": "custom::op",
+            "call_site": "m.py:1",
+            "bound_type": "unknown",
+            "call_count": 10,
+            "total_kernel_launches": 12,
+            "step_share_pct": 18.5,
+            "total_gpu_ms": 40.0,
+            "cp_gpu_ms": 40.0,
+        },
+        root_cause="r",
+    )
+    t_r, sum_r, rc_r, recs_r, _ = localize_finding(f_roof, "zh")
+    assert "18.5%" in t_r
+    assert "12 个 kernel" in sum_r
+    assert "关键路径" in rc_r
+    assert not any("FlashAttention" in r for r in recs_r)
+
+    # 4. Comparison markdown: zero-baseline -> N/A, integer count + 次, localized categories without raw list repr
+    dummy = DiagnosisReport(ir=UnifiedTraceIR(source_paths=["a.json"]), findings=[])
+    comp = ComparisonReport(
+        baseline_label="Base",
+        candidate_label="Opt",
+        baseline_report=dummy,
+        candidate_report=dummy,
+        metric_diffs=[
+            ComparisonMetricDiff(metric="Sync Drain Events", baseline=0.0, candidate=5.0, delta=5.0, delta_pct=0.0, unit="count"),
+        ],
+        resolved_categories=["RAGGED_LOOP"],
+        remaining_categories=[],
+        new_categories=["SYNC_DRAIN"],
+    )
+    md_zh = render_comparison_markdown(comp, lang="zh")
+    assert "`0 次`" in md_zh and "`5 次`" in md_zh and "`+5 次`" in md_zh
+    assert "`N/A`" in md_zh and "+0.0%" not in md_zh
+    assert "['RAGGED_LOOP']" not in md_zh and "动态形状串行循环 (`RAGGED_LOOP`)" in md_zh
+    assert "- **仍存在瓶颈**：无" in md_zh

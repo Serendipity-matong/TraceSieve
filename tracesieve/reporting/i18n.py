@@ -128,9 +128,13 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
     for key, label in (("forward", "前向"), ("backward", "反向"), ("unknown", "未归属方向")):
         dp = ev.get(key)
         if isinstance(dp, dict) and int(dp.get("scalar_simt_kernel_count", 0)) > 0:
+            dp_cnt = int(dp.get("scalar_simt_kernel_count", 0))
+            dp_simt_ms = float(dp.get("scalar_simt_total_ms", 0.0))
+            dp_op_ms = float(dp.get("op_total_gpu_ms", 0.0))
+            dp_share = float(dp.get("scalar_simt_share_of_op_gpu_pct", 0.0))
             dir_parts.append(
-                f"{label}命中 {dp['scalar_simt_kernel_count']} 次标量/SIMT kernel，耗时 {_fmt_ms(float(dp['scalar_simt_total_ms']))} "
-                f"（该方向关联算子总 GPU 耗时 {_fmt_ms(float(dp['op_total_gpu_ms']))}，占比 {dp['scalar_simt_share_of_op_gpu_pct']:.1f}%）"
+                f"{label}命中 {dp_cnt} 次标量/SIMT kernel，耗时 {_fmt_ms(dp_simt_ms)} "
+                f"（该方向关联算子总 GPU 耗时 {_fmt_ms(dp_op_ms)}，占比 {dp_share:.1f}%）"
             )
 
     summary = (
@@ -213,6 +217,8 @@ def _zh_dataloader_starvation(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str,
     gpu_ms = float(ev.get("gpu_starved_ms", 0.0))
     share = float(ev.get("window_share_pct", 0.0))
     has_workers = int(ev.get("worker_count", 0)) > 0
+    has_io_read = bool(ev.get("has_io_read", False))
+    gdi_max_pct = float(ev.get("get_data_info_share_max_pct", 0.0))
 
     title = f"DataLoader 主线程等待导致 GPU 饿死（{gpu_ms:.2f}ms GPU 空闲）"
     summary = (
@@ -221,11 +227,13 @@ def _zh_dataloader_starvation(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str,
     )
     root_cause = "上游 DataLoader worker 未能在上一轮 GPU 计算结束前交付下一批数据，导致主进程卡在取数队列上。"
     if has_workers:
-        recs = [
-            "结合下方 Worker 拆解定位耗时最长的阶段（如 `get_data_info` 里的随机小文件读盘或解码），将元数据打包为 LMDB/Parquet/WebDataset 或内存映射索引。",
-            "将热点数据分片或元数据预热至本地 NVMe SSD / `/dev/shm`，消除远程存储长尾毛刺。",
-            "在 worker 内部解耦异步预取并调整 `num_workers`、`prefetch_factor`、`pin_memory=True`。",
-        ]
+        recs = []
+        if has_io_read:
+            recs.append("消除 `get_data_info` 内的随机小文件读盘：将元数据打包为 LMDB/Parquet/WebDataset 或内存映射索引。")
+            recs.append("将热点数据分片或元数据预热至本地 NVMe SSD / `/dev/shm`，消除远程存储长尾毛刺。")
+        if gdi_max_pct >= 50.0:
+            recs.append("在 worker 启动阶段一次性预加载或共享紧凑元数据索引（使用 copy-on-write / 共享 Arrow 或 NumPy 缓冲区，避免多 worker 内存膨胀）。")
+        recs.append("在 worker 内部解耦异步预取并调整 `num_workers`、`prefetch_factor`、`pin_memory=True`。")
     else:
         recs = [
             "开启 `pin_memory=True`、`persistent_workers=True`、`prefetch_factor>=2`，并配合 `non_blocking=True` 让 H2D 拷贝与计算重叠。",
@@ -243,12 +251,16 @@ def _zh_dataloader_worker(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str
     b_cnt = int(ev.get("worker_batch_count", 0))
     main_cnt = int(ev.get("main_wait_count", 0))
     main_ms = float(ev.get("main_wait_ms", 0.0))
-    main_gpu_ms = float(ev.get("main_gpu_idle_ms", 0.0))
-    gdi_range = ev.get("get_data_info_share_pct_range", [0.0, 0.0])
+    raw_main_gpu_ms = ev.get("main_gpu_idle_ms")
+    main_gpu_ms = float(raw_main_gpu_ms) if raw_main_gpu_ms is not None else None
+    gdi_range = ev.get("get_data_info_share_pct_range") or [0.0, 0.0]
     slowest = ev.get("slowest_batch") or {}
     top_ops = ev.get("top_worker_inner_ops") or []
     has_io = float(slowest.get("io_read_s", 0.0)) > 0 or any(op.get("is_io_read") for op in top_ops)
-    main_fast = "main-thread fetch fast" in f.title.lower()
+    if "main_starved" in ev:
+        main_fast = not bool(ev.get("main_starved"))
+    else:
+        main_fast = "main-thread fetch fast" in f.title.lower()
 
     title = (
         f"DataLoader Worker 备料缓慢（{min_s:.2f}s–{max_s:.2f}s/批"
@@ -263,19 +275,20 @@ def _zh_dataloader_worker(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str
     slowest_str = ""
     if slowest:
         bid = f"Batch {slowest['batch_id']}" if slowest.get("batch_id") is not None else "最慢批次"
-        slowest_str = f"最慢批次 {bid}（worker `{slowest.get('worker_pid', '')}`）耗时 {slowest.get('fetch_s', 0.0):.2f}s"
+        slowest_str = f"最慢批次 {bid}（worker `{slowest.get('worker_pid', '')}`）耗时 {float(slowest.get('fetch_s', 0.0)):.2f}s"
         if float(slowest.get("get_data_info_s", 0.0)) > 0:
-            slowest_str += f"（`get_data_info`: {slowest['get_data_info_s']:.2f}s / {slowest.get('get_data_info_pct', 0.0):.1f}%）"
+            slowest_str += f"（`get_data_info`: {float(slowest.get('get_data_info_s', 0.0)):.2f}s / {float(slowest.get('get_data_info_pct', 0.0)):.1f}%）"
         if slowest.get("hotspot_chain"):
-            slowest_str += f"，热点调用链 `{slowest['hotspot_chain']}`（叶子自耗时 {slowest.get('top_inner_self_s', 0.0):.2f}s）"
+            slowest_str += f"，热点调用链 `{slowest['hotspot_chain']}`（叶子自耗时 {float(slowest.get('top_inner_self_s', 0.0)):.2f}s）"
         elif slowest.get("top_inner_op") and float(slowest.get("top_inner_self_s", 0.0)) > 0:
-            slowest_str += f"，独占耗时最高 `{slowest['top_inner_op']}`（{slowest['top_inner_self_s']:.2f}s）"
+            slowest_str += f"，独占耗时最高 `{slowest['top_inner_op']}`（{float(slowest.get('top_inner_self_s', 0.0)):.2f}s）"
         slowest_str += "。"
 
+    gpu_ov_clause = f"，实际 GPU 空闲重叠 {main_gpu_ms:.2f}ms" if main_gpu_ms is not None else ""
     main_note = (
-        f"本次窗口内主线程抓 {main_cnt} 批累计仅等待 {main_ms:.2f}ms（实际 GPU 空闲重叠 {main_gpu_ms:.2f}ms，被预取队列掩盖）"
+        f"本次窗口内主线程抓 {main_cnt} 批累计仅等待 {main_ms:.2f}ms（被预取队列掩盖{gpu_ov_clause}）"
         if main_fast
-        else f"主线程已出现等待（{main_cnt} 批共 {main_ms:.2f}ms，实际 GPU 空闲重叠 {main_gpu_ms:.2f}ms）"
+        else f"主线程已出现等待（{main_cnt} 批共 {main_ms:.2f}ms{gpu_ov_clause}）"
     )
     summary = (
         f"{w_cnt} 个 worker 共抓取 {b_cnt} 批数据，单批备料耗时 {min_s:.2f}s–{max_s:.2f}s（中位数 {med_s:.2f}s）{gdi_str}。"
@@ -454,22 +467,35 @@ def _zh_straggler_comm(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, L
         and float(top0.get("avg_us", 0.0)) < 200.0
     )
 
-    # Extract percentage from title if available
-    pct_str = ""
-    if "% of step" in f.title:
+    pct_val = ev.get("exposed_comm_pct")
+    if pct_val is not None:
+        pct_str = f"{float(pct_val):.1f}%"
+    elif "% of step" in f.title:
         try:
             pct_str = f.title.split(",")[-1].split("%")[0].strip() + "%"
         except Exception:
             pct_str = ""
+    else:
+        pct_str = ""
     title = f"集合通信暴露占比过高（{exp_ms:.2f}ms" + (f"，占窗口 {pct_str}" if pct_str else "") + "）"
 
+    overlap_pct = ev.get("comm_comp_overlap_pct")
+    overlap_clause = f"，通信-计算重叠率 {float(overlap_pct):.1f}%" if overlap_pct is not None else ""
     top_phrase = ""
     if isinstance(top0, dict):
+        t_name = str(top0.get("kernel_name", "<unknown>"))
+        t_cnt = int(top0.get("count", 0))
+        t_ms = float(top0.get("total_ms", 0.0))
+        t_avg = float(top0.get("avg_us", 0.0))
         top_phrase = (
-            f"耗时最高的集合通信 kernel：`{top0['kernel_name']}`"
-            f"（{top0['count']} 次，累计 {top0['total_ms']:.2f}ms，均值 {top0['avg_us']:.1f}us/次）。"
+            f"耗时最高的集合通信 kernel：`{t_name}`"
+            f"（{t_cnt} 次，累计 {t_ms:.2f}ms，均值 {t_avg:.1f}us/次）。"
         )
-    summary = f"未与计算重叠的暴露集合通信耗时 {exp_ms:.2f}ms" + (f"（占总窗口 {pct_str}）。" if pct_str else "。") + top_phrase
+    summary = (
+        f"未与计算重叠的暴露集合通信耗时 {exp_ms:.2f}ms"
+        + (f"（占总窗口 {pct_str}{overlap_clause}）。" if pct_str else (f"（{overlap_clause.lstrip('，')}）。" if overlap_clause else "。"))
+        + top_phrase
+    )
 
     if is_small_msg:
         root_cause = "高频微秒级集合通信 kernel 表明当前瓶颈为小消息延迟受限（如每层频繁触发 Ring AllReduce），而非单纯带宽打满。"
@@ -493,29 +519,43 @@ def _zh_roofline_op(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, List
     site = str(ev.get("call_site", "<unknown>"))
     bound = str(ev.get("bound_type") or "unknown")
     cnt = int(ev.get("call_count", 0))
+    launches = int(ev.get("total_kernel_launches", 0))
     gpu_ms = float(ev.get("total_gpu_ms", 0.0))
     cp_ms = float(ev.get("cp_gpu_ms", 0.0))
     bound_zh = {"compute": "计算密集型", "memory": "访存密集型"}.get(bound, "GPU")
 
-    pct_str = ""
-    if "% of step)" in f.title:
+    share_val = ev.get("step_share_pct")
+    if share_val is not None:
+        pct_str = f"{float(share_val):.1f}%"
+    elif "% of step)" in f.title:
         try:
             pct_str = f.title.rsplit("(", 1)[-1].split("%")[0].strip() + "%"
         except Exception:
             pct_str = ""
+    else:
+        pct_str = ""
     title = f"热点{bound_zh}算子 `{op_name}`（调用点 `{site}`" + (f"，占窗口 {pct_str}" if pct_str else "") + "）"
+    launch_phrase = f"（{launches} 个 kernel）" if launches > 0 else ""
     cp_phrase = f"（其中关键路径上 {cp_ms:.2f}ms）" if cp_ms > 0 else ""
-    summary = f"`{op_name}` 共调用 {cnt} 次，GPU 累计耗时 {gpu_ms:.2f}ms{cp_phrase}。"
-    root_cause = f"该主导{bound_zh}算子占据了较大比例的 GPU 执行时间。"
-    recs = (
-        [
+    summary = f"`{op_name}` 共调用 {cnt} 次{launch_phrase}，GPU 累计耗时 {gpu_ms:.2f}ms{cp_phrase}。"
+    root_cause = (
+        f"该主导{bound_zh}算子占据了较大比例的"
+        + ("关键路径 " if f.critical_path_backed else "")
+        + "GPU 执行时间。"
+    )
+    if bound == "memory":
+        recs = [
             "算子偏访存带宽受限：使用 `torch.compile` 或 Triton（如 Liger-Kernel）融合相邻的逐元素/归一化/激活算子。",
             "检查该调用点附近是否存在多余的布局拷贝（`.contiguous()`、transpose/cat 拷贝）。",
         ]
-        if bound == "memory"
-        else [
+    elif bound == "compute":
+        recs = [
             "算子偏计算密集：核查 BF16/FP8/TF32 Tensor Core 路径与矩阵维度对齐（8/16/64 的倍数）。",
             "若为 Attention/SDPA 算子，确认已命中 FlashAttention / cuDNN SDPA 后端而非 math 回退路径。",
         ]
-    )
+    else:
+        recs = [
+            "使用 Nsight Compute（`ncu`）剖析该算子，确认其属于访存带宽受限、算力受限还是延迟受限。",
+            "检查张量形状、数据类型（FP32 vs BF16/FP16）及 kernel 实现，评估算子融合或更优后端。",
+        ]
     return title, summary, root_cause, recs, []

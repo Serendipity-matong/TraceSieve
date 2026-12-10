@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Sequence, Tuple
 
 import plotly.express as px
 import streamlit as st
@@ -24,11 +25,38 @@ report_lang_label = st.sidebar.selectbox("Report Language / 报告语言", ["中
 report_lang = "zh" if report_lang_label == "中文" else "en"
 
 
-def _save_uploads(files, target_dir: Path) -> Path:
-    for f in files:
-        dest = target_dir / f.name
+def _sanitize_filename(raw_name: str, index: int, seen: set[str]) -> str:
+    """Strip directory components to prevent path traversal and disambiguate duplicate basenames."""
+    base = Path(raw_name).name or f"trace_{index}.json"
+    if base in (".", ".."):
+        base = f"trace_{index}.json"
+    candidate = base
+    if candidate in seen:
+        candidate = f"{index}_{base}"
+        suffix_idx = 1
+        while candidate in seen:
+            candidate = f"{index}_{suffix_idx}_{base}"
+            suffix_idx += 1
+    seen.add(candidate)
+    return candidate
+
+
+def _save_uploads(files: Sequence, target_dir: Path) -> Path:
+    seen: set[str] = set()
+    saved_paths: list[Path] = []
+    for idx, f in enumerate(files):
+        safe_name = _sanitize_filename(getattr(f, "name", f"trace_{idx}.json"), idx, seen)
+        dest = target_dir / safe_name
         dest.write_bytes(f.getvalue())
-    return target_dir if len(files) > 1 else target_dir / files[0].name
+        saved_paths.append(dest)
+    return target_dir if len(saved_paths) > 1 else saved_paths[0]
+
+
+def _upload_key(files: Sequence, enable_critical_path: bool) -> Tuple:
+    return (
+        tuple((getattr(f, "name", ""), getattr(f, "size", len(f.getvalue()))) for f in files),
+        enable_critical_path,
+    )
 
 
 if mode == "Single / Multi-Rank Diagnosis":
@@ -37,43 +65,50 @@ if mode == "Single / Multi-Rank Diagnosis":
         type=["json", "gz"],
         accept_multiple_files=True,
     )
-    if uploads and st.button("Run Diagnosis", type="primary"):
-        with st.spinner("Analyzing trace with TraceSieve native engine..."):
-            with tempfile.TemporaryDirectory() as tmp:
-                trace_target = _save_uploads(uploads, Path(tmp))
-                report = analyze_trace(trace_target, enable_critical_path=enable_cp)
+    if uploads:
+        cur_key = _upload_key(uploads, enable_cp)
+        if st.button("Run Diagnosis", type="primary"):
+            with st.spinner("Analyzing trace with TraceSieve native engine..."):
+                with tempfile.TemporaryDirectory() as tmp:
+                    trace_target = _save_uploads(uploads, Path(tmp))
+                    st.session_state["diag_report"] = analyze_trace(
+                        trace_target, enable_critical_path=enable_cp
+                    )
+                    st.session_state["diag_key"] = cur_key
 
-        s = report.ir.step_summary
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Total Window", f"{s.total_time_ms:.2f} ms")
-        c2.metric("GPU Compute", f"{s.compute_pct:.1f}%")
-        c3.metric("True GPU Idle", f"{s.idle_pct:.1f}%")
-        c4.metric("Exposed Comm", f"{s.exposed_comm_pct:.1f}%")
+        if st.session_state.get("diag_key") == cur_key and "diag_report" in st.session_state:
+            report = st.session_state["diag_report"]
+            s = report.ir.step_summary
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Window", f"{s.total_time_ms:.2f} ms")
+            c2.metric("GPU Compute", f"{s.compute_pct:.1f}%")
+            c3.metric("True GPU Idle", f"{s.idle_pct:.1f}%")
+            c4.metric("Exposed Comm", f"{s.exposed_comm_pct:.1f}%")
 
-        fig = px.pie(
-            names=["Compute", "Exposed Comm", "Memory/Copy", "True Idle"],
-            values=[
-                max(0.0, s.compute_us / 1000.0),
-                max(0.0, s.exposed_comm_us / 1000.0),
-                max(0.0, s.memory_us / 1000.0),
-                max(0.0, s.true_idle_us / 1000.0),
-            ],
-            title="GPU Timeline Breakdown (ms)",
-        )
-        st.plotly_chart(fig, use_container_width=True)
+            fig = px.pie(
+                names=["Compute", "Exposed Comm", "Memory/Copy", "True Idle"],
+                values=[
+                    max(0.0, s.compute_us / 1000.0),
+                    max(0.0, s.exposed_comm_us / 1000.0),
+                    max(0.0, s.memory_us / 1000.0),
+                    max(0.0, s.true_idle_us / 1000.0),
+                ],
+                title="GPU Timeline Breakdown (ms)",
+            )
+            st.plotly_chart(fig, use_container_width=True)
 
-        md = render_markdown_report(report, lang=report_lang)
-        st.markdown(md)
-        st.download_button(
-            "Download Markdown Report",
-            md,
-            file_name=f"tracesieve_report_{report_lang}.md",
-        )
-        st.download_button(
-            "Download JSON Report",
-            report.model_dump_json(indent=2),
-            file_name="tracesieve_report.json",
-        )
+            md = render_markdown_report(report, lang=report_lang)
+            st.markdown(md)
+            st.download_button(
+                "Download Markdown Report",
+                md,
+                file_name=f"tracesieve_report_{report_lang}.md",
+            )
+            st.download_button(
+                "Download JSON Report",
+                report.model_dump_json(indent=2),
+                file_name="tracesieve_report.json",
+            )
 else:
     col_a, col_b = st.columns(2)
     with col_a:
@@ -91,21 +126,28 @@ else:
             key="cand",
         )
 
-    if base_files and cand_files and st.button("Run A/B Comparison", type="primary"):
-        with st.spinner("Comparing baseline vs. optimized traces..."):
-            with tempfile.TemporaryDirectory() as tmp:
-                base_dir = Path(tmp) / "baseline"
-                cand_dir = Path(tmp) / "candidate"
-                base_dir.mkdir()
-                cand_dir.mkdir()
-                b_target = _save_uploads(base_files, base_dir)
-                c_target = _save_uploads(cand_files, cand_dir)
-                comp = compare_traces(b_target, c_target, enable_critical_path=enable_cp)
+    if base_files and cand_files:
+        cur_diff_key = (_upload_key(base_files, enable_cp), _upload_key(cand_files, enable_cp))
+        if st.button("Run A/B Comparison", type="primary"):
+            with st.spinner("Comparing baseline vs. optimized traces..."):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base_dir = Path(tmp) / "baseline"
+                    cand_dir = Path(tmp) / "candidate"
+                    base_dir.mkdir()
+                    cand_dir.mkdir()
+                    b_target = _save_uploads(base_files, base_dir)
+                    c_target = _save_uploads(cand_files, cand_dir)
+                    st.session_state["diff_report"] = compare_traces(
+                        b_target, c_target, enable_critical_path=enable_cp
+                    )
+                    st.session_state["diff_key"] = cur_diff_key
 
-        md = render_comparison_markdown(comp, lang=report_lang)
-        st.markdown(md)
-        st.download_button(
-            "Download Comparison Markdown",
-            md,
-            file_name=f"tracesieve_diff_{report_lang}.md",
-        )
+        if st.session_state.get("diff_key") == cur_diff_key and "diff_report" in st.session_state:
+            comp = st.session_state["diff_report"]
+            md = render_comparison_markdown(comp, lang=report_lang)
+            st.markdown(md)
+            st.download_button(
+                "Download Comparison Markdown",
+                md,
+                file_name=f"tracesieve_diff_{report_lang}.md",
+            )

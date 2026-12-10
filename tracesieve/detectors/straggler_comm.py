@@ -35,7 +35,9 @@ class StragglerCommDetector(BaseDetector):
 
             evidence = {
                 "exposed_comm_ms": round(exposed_comm_us / 1000.0, 2),
+                "exposed_comm_pct": round(exposed_comm_us / total_us * 100.0, 1),
                 "overlapped_comm_ms": round(ir.step_summary.overlapped_comm_us / 1000.0, 2),
+                "comm_comp_overlap_pct": overlap_pct,
                 "total_comm_kernel_count": s.total_comm_kernel_count,
                 "top_comm_kernels": [
                     {
