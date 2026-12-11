@@ -4,51 +4,81 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Standalone, critical-path-aware automated bottleneck diagnosis for PyTorch profiler (`.json` / `.json.gz`) traces.**
+**Standalone, critical-path-aware automated bottleneck diagnosis for PyTorch Kineto profiler (`.json` / `.json.gz`) traces.**
 
-TraceSieve is a **100% self-contained, lightweight** PyTorch Kineto trace diagnosis engine (only `pydantic>=2.0` required — zero dependency on `pandas`, `numpy`, `networkx`, or external profiling frameworks). It parses each trace **once** in $O(E \log E)$ time and combines macro distributed / critical-path analysis with micro operator, GPU timeline, and fine-grained idle-gap attribution, supporting both **CUDA** and **ROCm (HIP / RCCL)** across training and inference workloads.
+TraceSieve is a **100% self-contained, zero-bloat** performance diagnosis engine for PyTorch training and inference traces — requiring only `pydantic>=2.0` (zero dependency on `pandas`, `numpy`, `networkx`, or external profiling frameworks). It scans each trace **once** into a pre-bucketed `TraceIndex` in O(E log E) time, reconstructs the causal critical path, attributes GPU idle bubbles to exact host/device causes, and ranks actionable bottlenecks in English or Chinese across both **CUDA** and **ROCm (HIP / RCCL)**.
 
 ---
 
-## Highlights
+## Key Capabilities
 
-- **Single-Pass Native Engine ($O(E \log E)$)**: Parses Kineto JSON/gzip once and runs native op-tree attribution, GPU timeline sweep-line, multi-rank straggler/skew analysis, and causal critical-path DAG reconstruction in pure Python.
-- **Critical-Path-Weighted Prioritization**: Distinguishes hidden/overlapped work on auxiliary streams from bottlenecks that actually extend step latency.
-- **Fine-Grained Idle & Sync Attribution**: Separates explicit host-device sync drains (`.item()`, `.nonzero()`, `cudaFree`/`hipFree`, blocking D2H copies), queued stream waits (`StreamWaitEvent`), CPU starvation, and kernel launch overhead.
-- **Specialized Pluggable Detectors**:
-  - `RaggedLoopDetector` — dynamic-shape sequential loops with anti-CUDA-Graph guardrails (recommends Ragged Padding / Bucketing / Varlen).
-  - `SyncDrainDetector` & `GpuWaitDetector` — sync drains and queued cross-stream GPU waits.
-  - `DataLoaderStarvationDetector` — main-process DataLoader wait + worker-process drilldown (when traced).
-  - `CheckpointOverheadDetector` — blocking model checkpoint save overhead (D2H + disk write).
-  - `ComputePathDetector` & `RooflineOpDetector` — non-Tensor-Core scalar/SIMT fallbacks and critical-path-weighted hot ops.
-  - `StragglerCommDetector` — multi-rank straggler ranks, comm-comp overlap, and clock-offset-proof collective skew.
-- **Bilingual Reports + A/B Diff + Web UI**: English (`--lang en`) and Chinese (`--lang zh`) Markdown reports, JSON export, before-vs-after diff, and Streamlit upload UI.
+- **Single-Pass Native Engine**: Parses Kineto `.json` / `.json.gz` once into `TraceIndex` (`gpu_events`, `runtime_events`, `runtime_by_corr`, `cpu_ops`, `host_spans`, `capabilities`, `main_pid`), eliminating redundant raw-JSON scans.
+- **Causal Critical-Path Analysis**: Reconstructs step-scoped causal dependencies across main & autograd backward threads, GPU streams, and blocking syncs to separate true step-extending bottlenecks from hidden/overlapped work.
+- **Fine-Grained Idle & Sync Attribution**: Distinguishes explicit host-device sync drains (`.item()`, `.nonzero()`, `cudaFree`/`hipFree`, blocking D2H copies), queued cross-stream waits (`cudaStreamWaitEvent`/`hipStreamWaitEvent`), CPU dispatch starvation, and launch overhead.
+- **Multi-Rank Distributed Analysis**: Clock-offset-proof collective skew alignment, comm-comp overlap ratios, and straggler detection (both compute-bound and CPU/DataLoader-stalled stragglers), automatically focusing micro-analysis on the slowest rank unless pinned via `--rank`.
+- **Bilingual Reports, A/B Diff & Web UI**: Prioritized Markdown (`--lang en` / `--lang zh`) and JSON reports, before-vs-after A/B regression diffs, and an interactive Streamlit upload UI.
+
+---
+
+## Built-in Bottleneck Detectors (9)
+
+| Detector | Category | What It Diagnoses |
+| :--- | :--- | :--- |
+| `ScalarComputePathDetector` | `SCALAR_COMPUTE_PATH` | Forward/backward GEMM, Conv, SparseConv, or SDPA falling back to non-Tensor-Core scalar/SIMT kernels |
+| `RaggedLoopDetector` | `RAGGED_LOOP` | Dynamic-shape sequential loops launching fragmented tiny kernels (with anti-CUDA-Graph guardrails recommending padding/bucketing/varlen) |
+| `SyncDrainDetector` | `SYNC_DRAIN` | Explicit/implicit host-device queue drains (`.item()`, `nonzero`, `cudaFree`/`hipFree`, blocking D2H memcpy) |
+| `CheckpointOverheadDetector` | `CHECKPOINT_OVERHEAD` | Synchronous main-thread model checkpoint saves (D2H + disk serialization/write), isolated from async writer threads |
+| `DataLoaderStarvationDetector` | `DATALOADER_STARVATION` / `DATALOADER_WORKER_BOTTLENECK` | Main-process DataLoader GPU starvation and (when traced) worker-process `get_data_info` / I/O / `collate` drilldown |
+| `LaunchOverheadDetector` | `LAUNCH_OVERHEAD` | CPU host dispatch / kernel launch overhead starving the GPU |
+| `GpuWaitDetector` | `GPU_QUEUE_WAIT` | Queued GPU stream waits (`StreamWaitEvent`) and non-sync runtime-dominated bubbles |
+| `StragglerCommDetector` | `STRAGGLER_COMM` | Exposed NCCL/RCCL communication, small-message latency-bound collectives, and multi-rank straggler skew |
+| `RooflineOpDetector` | `ROOFLINE_OP` | Critical-path-weighted dominant compute, memory-bound, or custom GPU operators |
 
 ---
 
 ## Architecture
 
+TraceSieve follows a strict **4-layer acyclic (DAG) architecture** enforced by AST tests in CI:
+
 ```text
 PyTorch Profiler Trace (.json / .json.gz, single-rank or multi-rank)
                          │
-                         ▼  (Single-pass JSON load & capability probe)
-    ┌────────────────────┼────────────────────┬────────────────────┐
-    ▼                    ▼                    ▼                    ▼
-[Op Tree]          [GPU Timeline]      [Distributed]       [Critical Path]
-• Call-site &      • Compute/Comm/     • Straggler rank    • Causal backward
-  Input Dims         Idle sweep-line   • Comm-comp overlap   DAG trace
-• Kernel exec-path • Sync / Wait /     • Clock-offset-     • CP breakdown &
-  classification     Starvation gaps     proof NCCL skew     correlation IDs
-    └────────────────────┴────────────────────┴────────────────────┘
-                         │  + Domain Extractors (DataLoader, Checkpoint, ComputePath, Comm)
                          ▼
-       [Unified Trace IR + Correlation-ID Critical-Path Alignment]
+┌──────────────────────────────────────────────────────────────────────┐
+│ Layer 1 · core/        loader · kineto · trace_index · intervals ·   │
+│                        frames  (Single-pass TraceIndex + Capabilities)│
+└────────────────────────┬─────────────────────────────────────────────┘
+                         ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Layer 2 · analyzers/   op_tree · timeline · critical_path ·          │
+│                        distributed · dataloader · checkpoint ·       │
+│                        compute_path   (All consume shared TraceIndex)│
+└────────────────────────┬─────────────────────────────────────────────┘
+                         ▼
+             [ UnifiedTraceIR (schema.py) ]
                          │
                          ▼
-               [Pluggable Bottleneck Detectors]
-                         │
+┌──────────────────────────────────────────────────────────────────────┐
+│ Layer 3 · detectors/   9 pluggable bottleneck detectors (IR-only)    │
+└────────────────────────┬─────────────────────────────────────────────┘
                          ▼
-      [Prioritized EN / ZH Markdown, JSON Report & A/B Diff]
+┌──────────────────────────────────────────────────────────────────────┐
+│ Layer 4 · reporting/   markdown.py · i18n.py (EN/ZH reports & diff)  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### Repository Layout
+
+```text
+tracesieve/
+├── schema.py        # Pure Pydantic IR, Finding, DiagnosisReport & ComparisonReport schemas
+├── core/            # File discovery, Kineto rules, single-pass TraceIndex, intervals, call frames
+├── analyzers/       # 7 native analyzers populating UnifiedTraceIR
+├── detectors/       # Base helpers + 9 independent IR-only bottleneck detectors
+├── reporting/       # Bilingual Markdown & A/B diff renderer (EN / ZH)
+├── engine.py        # Top-level orchestrator (`analyze_trace`, `compare_traces`)
+└── cli.py           # `tracesieve` CLI entrypoint
+app.py               # Optional Streamlit drag-and-drop Web UI
 ```
 
 ---
@@ -59,8 +89,12 @@ PyTorch Profiler Trace (.json / .json.gz, single-rank or multi-rank)
 
 ```bash
 pip install -e .
-# Optional: install UI extras (Streamlit + Plotly)
+
+# Optional: Streamlit + Plotly Web UI
 pip install -e ".[ui]"
+
+# Optional: test dependencies
+pip install -e ".[dev]"
 ```
 
 ### 2. Collect a PyTorch Profiler Trace
@@ -83,17 +117,51 @@ with torch.profiler.profile(
 ### 3. Run via CLI
 
 ```bash
-# Single or multi-rank diagnosis (English or Chinese)
+# Single-rank or multi-rank directory diagnosis (English or Chinese)
 tracesieve analyze path/to/trace_rank0.json.gz --lang zh -o report.md --json report.json
 
-# Before vs. After optimization comparison
+# Pin a specific rank, step, or custom critical-path annotation
+tracesieve analyze path/to/rank_dir/ --rank 0 --step 2 --lang en
+
+# Before vs. After A/B comparison
 tracesieve diff baseline.json.gz optimized.json.gz --lang zh -o diff_report.md
 ```
 
-### 4. Run via Web UI (Drag-and-Drop JSON Upload)
+**CLI Options (`tracesieve analyze`)**:
+- `--rank <int>`: Pin micro-analysis and critical path to a specific rank (otherwise focuses on the detected straggler rank).
+- `--step <int>`: Target `ProfilerStep#<id>` for step-scoped critical path (default picks a steady-state step).
+- `--annotation <str>`: Custom `user_annotation` / `cpu_op` window name for critical-path analysis.
+- `--no-critical-path`: Disable step-scoped critical-path analysis.
+- `--lang {en,zh}`: Output language (`en` default, `zh` Chinese).
+- `-o, --output <path>` / `--json <path>`: Export Markdown and/or structured JSON report.
+
+### 4. Use via Python API
+
+```python
+from tracesieve import (
+    analyze_trace,
+    compare_traces,
+    render_comparison_markdown,
+    render_markdown_report,
+)
+
+report = analyze_trace("trace_rank0.json.gz")
+print(render_markdown_report(report, lang="zh"))
+
+comp = compare_traces("baseline.json.gz", "optimized.json.gz")
+print(render_comparison_markdown(comp, lang="zh"))
+```
+
+### 5. Run via Web UI
 
 ```bash
 streamlit run app.py
+```
+
+### 6. Run Tests
+
+```bash
+python3 -m pytest -v
 ```
 
 ---
