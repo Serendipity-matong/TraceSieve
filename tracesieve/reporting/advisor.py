@@ -1,0 +1,349 @@
+"""Single-pass AI suggestion generator over a TraceSieve `DiagnosisReport`.
+
+Packs deterministic diagnosis data into a compact digest, sends ONE request to
+any OpenAI-compatible Chat Completions endpoint (pure stdlib `urllib`), and
+returns 1-3 short, plain-language, actionable modification suggestions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Protocol
+
+from pydantic import BaseModel, Field
+
+from ..schema import DiagnosisReport
+from .i18n import normalize_lang
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+class LLMClientError(RuntimeError):
+    """Raised when the OpenAI-compatible HTTP call fails."""
+
+
+@dataclass
+class LLMConfig:
+    """Connection config for any OpenAI-compatible endpoint (OpenAI, DeepSeek, Qwen, vLLM, Ollama)."""
+
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    timeout_s: float = 45.0
+    temperature: float = 0.2
+    max_tokens: int = 1024
+    extra_headers: Dict[str, str] = field(default_factory=dict)
+
+    def resolved_api_key(self) -> str:
+        return (
+            self.api_key
+            or os.environ.get("TRACESIEVE_LLM_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        )
+
+    def resolved_base_url(self) -> str:
+        raw = (
+            self.base_url
+            or os.environ.get("TRACESIEVE_LLM_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        return raw.rstrip("/")
+
+    def resolved_model(self) -> str:
+        return (
+            self.model
+            or os.environ.get("TRACESIEVE_LLM_MODEL")
+            or os.environ.get("OPENAI_MODEL")
+            or "gpt-4o-mini"
+        )
+
+
+class SimpleSuggestion(BaseModel):
+    """One concise, plain-language optimization suggestion."""
+
+    title: str
+    problem: str
+    action: str
+    expected_gain: str = ""
+
+
+class AdviceResult(BaseModel):
+    """Concise plain-language advice produced from a `DiagnosisReport`."""
+
+    summary: str
+    suggestions: List[SimpleSuggestion] = Field(default_factory=list)
+    raw_text: str = ""
+
+    def to_markdown(self, lang: str = "zh") -> str:
+        """Render the concise advice as short, easy-to-read Markdown."""
+        is_zh = normalize_lang(lang) == "zh"
+        if not self.suggestions:
+            return self.summary or self.raw_text
+
+        lines = [f"**{'一句话结论' if is_zh else 'Summary'}**：{self.summary}", ""]
+        for i, item in enumerate(self.suggestions, start=1):
+            gain_str = f"（{item.expected_gain}）" if (is_zh and item.expected_gain) else (
+                f" ({item.expected_gain})" if item.expected_gain else ""
+            )
+            lines.append(f"{i}. **{item.title}**{gain_str}")
+            if is_zh:
+                lines.append(f"   - **卡在哪**：{item.problem}")
+                lines.append(f"   - **怎么改**：{item.action}")
+            else:
+                lines.append(f"   - **Bottleneck**: {item.problem}")
+                lines.append(f"   - **What to change**: {item.action}")
+        return "\n".join(lines)
+
+
+class TextCompletionClient(Protocol):
+    """Minimal protocol for `OpenAICompatClient` and custom/mock LLM clients."""
+
+    def complete(self, messages: List[Dict[str, str]]) -> str:
+        ...
+
+
+class OpenAICompatClient:
+    """Zero-dependency HTTP client for OpenAI-compatible `/chat/completions`."""
+
+    def __init__(self, config: Optional[LLMConfig] = None) -> None:
+        self.config = config or LLMConfig()
+
+    def _endpoint_url(self) -> str:
+        base = self.config.resolved_base_url()
+        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+
+    def complete(self, messages: List[Dict[str, str]]) -> str:
+        payload = {
+            "model": self.config.resolved_model(),
+            "messages": messages,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        api_key = self.config.resolved_api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(self.config.extra_headers)
+
+        req = urllib.request.Request(
+            self._endpoint_url(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            raise LLMClientError(f"LLM HTTP {exc.code} from {self._endpoint_url()}: {err_body}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMClientError(f"LLM network error calling {self._endpoint_url()}: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise LLMClientError(f"LLM request timed out after {self.config.timeout_s}s") from exc
+
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise LLMClientError(f"LLM returned invalid JSON: {raw_body[:300]}") from exc
+
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise LLMClientError(f"LLM response missing `choices`: {raw_body[:300]}")
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
+        content = msg.get("content") if isinstance(msg, dict) else ""
+        return str(content or "").strip()
+
+
+def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
+    """Compress `DiagnosisReport` into a compact, high-signal JSON payload for a single LLM pass."""
+    ir = report.ir
+    s = ir.step_summary
+    cp = ir.critical_path
+    st = ir.straggler_info
+    dl = ir.dataloader_profile
+    ckpt = ir.checkpoint_profile
+
+    top_gaps = sorted(ir.idle_gaps, key=lambda g: g.dur_us, reverse=True)[:6]
+    top_ops = sorted(ir.op_aggregates, key=lambda o: o.cp_gpu_us if cp.succeeded else o.total_gpu_us, reverse=True)[:6]
+
+    return {
+        "window": {
+            "ranks": ir.capabilities.num_ranks,
+            "focus_rank": ir.primary_rank,
+            "total_ms": round(s.total_time_ms, 2),
+            "compute_pct": round(s.compute_pct, 1),
+            "idle_pct": round(s.idle_pct, 1),
+            "exposed_comm_pct": round(s.exposed_comm_pct, 1),
+            "dataloader_wait_ms": round(ir.dataloader_wait_us / 1000.0, 2),
+        },
+        "critical_path_pct": cp.bound_breakdown_pct if cp.succeeded else {},
+        "straggler": {
+            "ranks": st.potential_straggler_ranks,
+            "max_comm_skew_ms": round(st.max_comm_skew_us / 1000.0, 2),
+            "worst_collective": st.worst_collective_name,
+        }
+        if st.analyzed
+        else None,
+        "findings": [
+            {
+                "severity": f.severity.value,
+                "category": f.category,
+                "gain_ms": f.estimated_step_gain_ms,
+                "title": f.title,
+                "summary": f.summary,
+                "anti_recommendations": f.anti_recommendations,
+            }
+            for f in report.findings[:6]
+        ],
+        "top_idle_gaps": [
+            {
+                "dur_ms": round(g.dur_us / 1000.0, 2),
+                "label": g.label,
+                "drain_type": g.drain_type,
+                "sync_call": g.sync_call_name,
+                "runtime": g.top_runtime,
+                "cpu_op": g.covering_cpu_op,
+                "call_stack": g.call_stack,
+            }
+            for g in top_gaps
+        ],
+        "top_ops": [
+            {
+                "op": o.op_name,
+                "call_site": o.call_site,
+                "calls": o.call_count,
+                "gpu_ms": round(o.total_gpu_us / 1000.0, 2),
+                "cp_gpu_ms": round(o.cp_gpu_us / 1000.0, 2),
+                "shapes": o.sample_shapes[:2],
+                "top_kernel": o.kernel_breakdown[0].kernel_name if o.kernel_breakdown else None,
+            }
+            for o in top_ops
+        ],
+        "dataloader": {
+            "main_wait_count": dl.main_wait_count,
+            "main_wait_ms": round(dl.main_wait_us / 1000.0, 2),
+            "main_gpu_idle_ms": round(dl.main_gpu_idle_us / 1000.0, 2) if dl.main_gpu_idle_us is not None else None,
+            "worker_count": len(dl.worker_pids),
+            "slowest_hotspot": dl.slowest_batch.hotspot_chain if dl.slowest_batch else None,
+        }
+        if dl.main_wait_count > 0 or dl.worker_batch_count > 0
+        else None,
+        "checkpoints": {
+            "count": ckpt.save_count,
+            "total_ms": round(ckpt.total_save_us / 1000.0, 2),
+            "saves_per_step": ckpt.saves_per_step_ratio,
+        }
+        if ckpt.save_count > 0
+        else None,
+    }
+
+
+def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> List[Dict[str, str]]:
+    payload_str = json.dumps(digest, ensure_ascii=False, separators=(",", ":"))
+    if lang == "zh":
+        system = (
+            "你是 PyTorch 性能优化助手。请扫一遍给出的诊断数据，用最简短、通俗的大白话给出修改建议。\n"
+            "要求：\n"
+            f"1. 最多输出 {max_suggestions} 条最值得改的建议（按收益从大到小）；明显重叠的瓶颈合并成一条，别重复算收益。\n"
+            "2. 每条尽量短小直白（每项 1 句话），少用黑话，直接说清楚：卡在哪、怎么改、大概省多少时间。\n"
+            "3. 严格遵守数据里的 anti_recommendations，绝不编造数据里没有的文件或数字。\n"
+            '4. 只返回如下 JSON（不要多余解释）：\n'
+            '{"summary":"一句话说明整体主要慢在哪","suggestions":[{"title":"简短标题","problem":"一句话说清卡在哪","action":"一句话说清具体改什么","expected_gain":"预计省 ~XXms"}]}'
+        )
+        user = f"诊断数据：\n{payload_str}"
+    else:
+        system = (
+            "You are a PyTorch performance assistant. Scan the diagnosis digest once and give the simplest, "
+            "shortest, plain-language fix suggestions.\n"
+            "Rules:\n"
+            f"1. Return at most {max_suggestions} highest-impact suggestions; merge overlapping issues instead of double-counting gains.\n"
+            "2. Keep every field to 1 short plain sentence: where it stalls, what to change, and rough time saved.\n"
+            "3. Respect any `anti_recommendations` and never invent numbers or files not in the data.\n"
+            "4. Return strict JSON only:\n"
+            '{"summary":"One-sentence bottom line","suggestions":[{"title":"Short title","problem":"1-sentence bottleneck","action":"1-sentence concrete change","expected_gain":"~XXms saved"}]}'
+        )
+        user = f"Diagnosis digest:\n{payload_str}"
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _parse_advice(raw_text: str, max_suggestions: int) -> AdviceResult:
+    cleaned = raw_text.strip()
+    candidate = cleaned
+    m = _JSON_BLOCK_RE.search(cleaned)
+    if m:
+        candidate = m.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            candidate = cleaned[start : end + 1]
+
+    try:
+        obj = json.loads(candidate)
+    except json.JSONDecodeError:
+        return AdviceResult(summary=cleaned, suggestions=[], raw_text=cleaned)
+
+    if not isinstance(obj, dict):
+        return AdviceResult(summary=cleaned, suggestions=[], raw_text=cleaned)
+
+    summary = str(obj.get("summary") or "").strip()
+    raw_items = obj.get("suggestions")
+    items: List[SimpleSuggestion] = []
+    if isinstance(raw_items, list):
+        for entry in raw_items[:max_suggestions]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            problem = str(entry.get("problem") or "").strip()
+            action = str(entry.get("action") or "").strip()
+            gain = str(entry.get("expected_gain") or "").strip()
+            if title or action:
+                items.append(
+                    SimpleSuggestion(
+                        title=title or "优化建议",
+                        problem=problem,
+                        action=action,
+                        expected_gain=gain,
+                    )
+                )
+    if not summary and not items:
+        return AdviceResult(summary=cleaned, suggestions=[], raw_text=cleaned)
+    return AdviceResult(summary=summary, suggestions=items, raw_text=cleaned)
+
+
+def generate_advice(
+    report: DiagnosisReport,
+    *,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    lang: str = "zh",
+    max_suggestions: int = 3,
+    timeout_s: float = 45.0,
+    client: Optional[TextCompletionClient] = None,
+) -> AdviceResult:
+    """Hand a deterministic `DiagnosisReport` to an AI once to get 1-3 short, plain-language fix suggestions."""
+    norm_lang = normalize_lang(lang)
+    cap = max(1, min(int(max_suggestions), 5))
+    digest = build_diagnosis_digest(report)
+    messages = _build_messages(digest, norm_lang, cap)
+    active_client: TextCompletionClient = client or OpenAICompatClient(
+        LLMConfig(api_key=api_key, base_url=base_url, model=model, timeout_s=timeout_s)
+    )
+    raw = active_client.complete(messages)
+    return _parse_advice(raw, max_suggestions=cap)
