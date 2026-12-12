@@ -75,7 +75,7 @@ tracesieve/
 ├── core/            # File discovery, Kineto rules, single-pass TraceIndex, intervals, call frames
 ├── analyzers/       # 7 native analyzers populating UnifiedTraceIR
 ├── detectors/       # Base helpers + 9 independent IR-only bottleneck detectors
-├── reporting/       # Bilingual Markdown & A/B diff renderer (EN / ZH)
+├── reporting/       # Bilingual Markdown, A/B diff & single-pass AI advice (`advisor.py`)
 ├── engine.py        # Top-level orchestrator (`analyze_trace`, `compare_traces`)
 └── cli.py           # `tracesieve` CLI entrypoint
 app.py               # Optional Streamlit drag-and-drop Web UI
@@ -135,21 +135,33 @@ tracesieve diff baseline.json.gz optimized.json.gz --lang zh -o diff_report.md
 - `--lang {en,zh}`: Output language (`en` default, `zh` Chinese).
 - `-o, --output <path>` / `--json <path>`: Export Markdown and/or structured JSON report.
 
-### 4. Use via Python API
+### 4. Use via Python API (Including Single-Pass AI Advice)
 
 ```python
 from tracesieve import (
     analyze_trace,
     compare_traces,
+    generate_advice,
     render_comparison_markdown,
     render_markdown_report,
 )
 
+# 1. Deterministic diagnosis & A/B comparison
 report = analyze_trace("trace_rank0.json.gz")
 print(render_markdown_report(report, lang="zh"))
 
 comp = compare_traces("baseline.json.gz", "optimized.json.gz")
 print(render_comparison_markdown(comp, lang="zh"))
+
+# 2. Optional: hand `report` to any OpenAI-compatible AI once for 1-3 short, plain-language fix suggestions
+advice = generate_advice(
+    report,
+    api_key="YOUR_API_KEY",                  # or set OPENAI_API_KEY / TRACESIEVE_LLM_API_KEY
+    base_url="https://api.deepseek.com/v1",  # or OPENAI_BASE_URL / TRACESIEVE_LLM_BASE_URL
+    model="deepseek-chat",                   # or OPENAI_MODEL / TRACESIEVE_LLM_MODEL
+    lang="zh",
+)
+print(advice.to_markdown())
 ```
 
 ### 5. Run via Web UI
