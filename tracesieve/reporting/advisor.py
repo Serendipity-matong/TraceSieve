@@ -21,6 +21,14 @@ from ..schema import DiagnosisReport
 from .i18n import normalize_lang
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _clip(text: Optional[str], max_len: int = 160) -> Optional[str]:
+    if text is None:
+        return None
+    s = str(text)
+    return s if len(s) <= max_len else s[: max_len - 3] + "..."
 
 
 class LLMClientError(RuntimeError):
@@ -31,7 +39,7 @@ class LLMClientError(RuntimeError):
 class LLMConfig:
     """Connection config for any OpenAI-compatible endpoint (OpenAI, DeepSeek, Qwen, vLLM, Ollama)."""
 
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     base_url: Optional[str] = None
     model: Optional[str] = None
     timeout_s: float = 45.0
@@ -87,7 +95,7 @@ class AdviceResult(BaseModel):
         if not self.suggestions:
             return self.summary or self.raw_text
 
-        lines = [f"**{'一句话结论' if is_zh else 'Summary'}**：{self.summary}", ""]
+        lines = [f"**一句话结论**：{self.summary}" if is_zh else f"**Summary**: {self.summary}", ""]
         for i, item in enumerate(self.suggestions, start=1):
             gain_str = f"（{item.expected_gain}）" if (is_zh and item.expected_gain) else (
                 f" ({item.expected_gain})" if item.expected_gain else ""
@@ -155,12 +163,16 @@ class OpenAICompatClient:
             raise LLMClientError(f"LLM network error calling {self._endpoint_url()}: {exc.reason}") from exc
         except TimeoutError as exc:
             raise LLMClientError(f"LLM request timed out after {self.config.timeout_s}s") from exc
+        except OSError as exc:
+            raise LLMClientError(f"LLM connection error calling {self._endpoint_url()}: {exc}") from exc
 
         try:
             data = json.loads(raw_body)
         except json.JSONDecodeError as exc:
             raise LLMClientError(f"LLM returned invalid JSON: {raw_body[:300]}") from exc
 
+        if not isinstance(data, dict):
+            raise LLMClientError(f"LLM response must be a JSON object: {raw_body[:300]}")
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMClientError(f"LLM response missing `choices`: {raw_body[:300]}")
@@ -179,7 +191,19 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
     ckpt = ir.checkpoint_profile
 
     top_gaps = sorted(ir.idle_gaps, key=lambda g: g.dur_us, reverse=True)[:6]
+    gap_origin_us = min((g.start_us for g in ir.idle_gaps), default=0.0)
     top_ops = sorted(ir.op_aggregates, key=lambda o: o.cp_gpu_us if cp.succeeded else o.total_gpu_us, reverse=True)[:6]
+    scalar_fams = [
+        {
+            "family": fam.family,
+            "backend": fam.backend,
+            "scalar_simt_ms": round(fam.total_scalar_simt_us / 1000.0, 2),
+            "family_gpu_ms": round(fam.total_family_gpu_us / 1000.0, 2),
+            "kernels": fam.total_scalar_simt_kernel_count,
+        }
+        for fam in ir.compute_path_profile.families
+        if fam.total_scalar_simt_us > 0
+    ][:3]
 
     return {
         "window": {
@@ -195,7 +219,7 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
         "straggler": {
             "ranks": st.potential_straggler_ranks,
             "max_comm_skew_ms": round(st.max_comm_skew_us / 1000.0, 2),
-            "worst_collective": st.worst_collective_name,
+            "worst_collective": _clip(st.worst_collective_name),
         }
         if st.analyzed
         else None,
@@ -204,36 +228,39 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
                 "severity": f.severity.value,
                 "category": f.category,
                 "gain_ms": f.estimated_step_gain_ms,
-                "title": f.title,
-                "summary": f.summary,
+                "title": _clip(f.title),
+                "summary": _clip(f.summary, 240),
                 "anti_recommendations": f.anti_recommendations,
             }
             for f in report.findings[:6]
         ],
         "top_idle_gaps": [
             {
+                "rel_start_ms": round((g.start_us - gap_origin_us) / 1000.0, 2),
+                "rel_end_ms": round((g.end_us - gap_origin_us) / 1000.0, 2),
                 "dur_ms": round(g.dur_us / 1000.0, 2),
                 "label": g.label,
                 "drain_type": g.drain_type,
                 "sync_call": g.sync_call_name,
                 "runtime": g.top_runtime,
-                "cpu_op": g.covering_cpu_op,
-                "call_stack": g.call_stack,
+                "cpu_op": _clip(g.covering_cpu_op),
+                "call_stack": _clip(g.call_stack),
             }
             for g in top_gaps
         ],
         "top_ops": [
             {
-                "op": o.op_name,
-                "call_site": o.call_site,
+                "op": _clip(o.op_name),
+                "call_site": _clip(o.call_site),
                 "calls": o.call_count,
                 "gpu_ms": round(o.total_gpu_us / 1000.0, 2),
                 "cp_gpu_ms": round(o.cp_gpu_us / 1000.0, 2),
                 "shapes": o.sample_shapes[:2],
-                "top_kernel": o.kernel_breakdown[0].kernel_name if o.kernel_breakdown else None,
+                "top_kernel": _clip(o.kernel_breakdown[0].kernel_name) if o.kernel_breakdown else None,
             }
             for o in top_ops
         ],
+        "scalar_compute_paths": scalar_fams or None,
         "dataloader": {
             "main_wait_count": dl.main_wait_count,
             "main_wait_ms": round(dl.main_wait_us / 1000.0, 2),
@@ -281,12 +308,12 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def _parse_advice(raw_text: str, max_suggestions: int) -> AdviceResult:
-    cleaned = raw_text.strip()
+def _parse_advice(raw_text: str, max_suggestions: int, lang: str = "zh") -> AdviceResult:
+    cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
     candidate = cleaned
-    m = _JSON_BLOCK_RE.search(cleaned)
-    if m:
-        candidate = m.group(1)
+    fenced = _JSON_BLOCK_RE.findall(cleaned)
+    if fenced:
+        candidate = fenced[-1]
     else:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
@@ -301,6 +328,7 @@ def _parse_advice(raw_text: str, max_suggestions: int) -> AdviceResult:
     if not isinstance(obj, dict):
         return AdviceResult(summary=cleaned, suggestions=[], raw_text=cleaned)
 
+    default_title = "优化建议" if normalize_lang(lang) == "zh" else "Optimization Suggestion"
     summary = str(obj.get("summary") or "").strip()
     raw_items = obj.get("suggestions")
     items: List[SimpleSuggestion] = []
@@ -315,7 +343,7 @@ def _parse_advice(raw_text: str, max_suggestions: int) -> AdviceResult:
             if title or action:
                 items.append(
                     SimpleSuggestion(
-                        title=title or "优化建议",
+                        title=title or default_title,
                         problem=problem,
                         action=action,
                         expected_gain=gain,
@@ -346,4 +374,4 @@ def generate_advice(
         LLMConfig(api_key=api_key, base_url=base_url, model=model, timeout_s=timeout_s)
     )
     raw = active_client.complete(messages)
-    return _parse_advice(raw, max_suggestions=cap)
+    return _parse_advice(raw, max_suggestions=cap, lang=norm_lang)
