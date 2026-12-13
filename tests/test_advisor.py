@@ -145,3 +145,73 @@ def test_openai_compat_client_http_payload_and_errors(monkeypatch: pytest.Monkey
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=45.0: FakeResp({"choices": []}))
     with pytest.raises(LLMClientError):
         client.complete([{"role": "user", "content": "hi"}])
+
+
+def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify <think> stripping, api_key repr redaction, OSError/non-dict wrapping, digest clipping, and EN formatting."""
+    from tracesieve.schema import ComputeFamilyProfile, ComputePathProfile, KernelMatchStat
+
+    # 1. api_key must not appear in repr(LLMConfig)
+    cfg = LLMConfig(api_key="sk-secret-value-123", base_url="https://api.example.com/v1", model="deepseek-reasoner")
+    assert "sk-secret-value-123" not in repr(cfg)
+
+    # 2. Digest includes relative gap timestamps, scalar_compute_paths, and clips huge kernel names
+    rep = _sample_report()
+    rep.ir.compute_path_profile = ComputePathProfile(
+        total_scalar_simt_us=25_000.0,
+        families=[
+            ComputeFamilyProfile(
+                family="gemm",
+                backend="cublas",
+                total_scalar_simt_kernel_count=12,
+                total_scalar_simt_us=25_000.0,
+                total_family_gpu_us=30_000.0,
+            )
+        ],
+    )
+    rep.ir.op_aggregates[0].kernel_breakdown = [
+        KernelMatchStat(kernel_name="x" * 300, count=10, total_us=35_000.0, exec_path="tensor_core")
+    ]
+    digest = build_diagnosis_digest(rep)
+    assert digest["top_idle_gaps"][0]["rel_start_ms"] == 0.0
+    assert digest["top_idle_gaps"][0]["rel_end_ms"] == 40.0
+    assert digest["scalar_compute_paths"][0]["family"] == "gemm"
+    assert len(digest["top_ops"][0]["top_kernel"]) <= 160
+
+    # 3. <think> block with braces must not break JSON parsing; EN uses ASCII colon and English fallback title
+    class FakeThinkingClient:
+        def complete(self, messages: List[Dict[str, str]]) -> str:
+            return (
+                "<think>considering {not: valid json} inside reasoning</think>\n"
+                '{"summary":"Main stall is sync logging.","suggestions":[{"title":"","problem":"item() blocks GPU","action":"Log every 50 steps.","expected_gain":"~34ms"}]}'
+            )
+
+    adv_en = generate_advice(rep, client=FakeThinkingClient(), lang="en")
+    assert adv_en.suggestions[0].title == "Optimization Suggestion"
+    md_en = adv_en.to_markdown("en")
+    assert "**Summary**: Main stall is sync logging." in md_en
+    assert "：" not in md_en
+
+    # 4. OSError and non-dict JSON responses raise LLMClientError cleanly
+    client = OpenAICompatClient(cfg)
+
+    def raise_oserror(req, timeout=45.0):
+        raise OSError("connection reset by peer")
+
+    monkeypatch.setattr("urllib.request.urlopen", raise_oserror)
+    with pytest.raises(LLMClientError):
+        client.complete([{"role": "user", "content": "hi"}])
+
+    class FakeListResp:
+        def read(self) -> bytes:
+            return b"[1, 2, 3]"
+
+        def __enter__(self) -> "FakeListResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=45.0: FakeListResp())
+    with pytest.raises(LLMClientError):
+        client.complete([{"role": "user", "content": "hi"}])
