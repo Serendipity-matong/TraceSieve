@@ -69,10 +69,15 @@ def _sample_report() -> DiagnosisReport:
 def test_digest_and_generate_advice_structured_and_fallback() -> None:
     """`generate_advice` must pack a compact digest, parse structured JSON, and fall back cleanly on plain text."""
     rep = _sample_report()
+    rep.ir.dataloader_profile.main_wait_spans = [(500.0, 42_000.0)]
     digest = build_diagnosis_digest(rep)
     assert digest["window"]["total_ms"] == 100.0
+    assert digest["window"]["compute_ms"] == 40.0
+    assert digest["window"]["idle_ms"] == 60.0
+    assert digest["window"]["exposed_comm_ms"] == 0.0
     assert digest["findings"][0]["category"] == "SYNC_DRAIN"
     assert digest["top_idle_gaps"][0]["call_stack"] == "train.py(42): log_loss"
+    assert digest["top_idle_gaps"][0]["in_dataloader"] is True
 
     captured_msgs: List[Dict[str, str]] = []
 

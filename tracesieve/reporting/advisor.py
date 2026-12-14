@@ -192,6 +192,7 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
 
     top_gaps = sorted(ir.idle_gaps, key=lambda g: g.dur_us, reverse=True)[:6]
     gap_origin_us = min((g.start_us for g in ir.idle_gaps), default=0.0)
+    dl_spans = dl.main_wait_spans
     top_ops = sorted(ir.op_aggregates, key=lambda o: o.cp_gpu_us if cp.succeeded else o.total_gpu_us, reverse=True)[:6]
     scalar_fams = [
         {
@@ -210,8 +211,11 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
             "ranks": ir.capabilities.num_ranks,
             "focus_rank": ir.primary_rank,
             "total_ms": round(s.total_time_ms, 2),
+            "compute_ms": round(s.compute_us / 1000.0, 2),
             "compute_pct": round(s.compute_pct, 1),
+            "idle_ms": round(s.true_idle_us / 1000.0, 2),
             "idle_pct": round(s.idle_pct, 1),
+            "exposed_comm_ms": round(s.exposed_comm_us / 1000.0, 2),
             "exposed_comm_pct": round(s.exposed_comm_pct, 1),
             "dataloader_wait_ms": round(ir.dataloader_wait_us / 1000.0, 2),
         },
@@ -245,6 +249,11 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
                 "runtime": g.top_runtime,
                 "cpu_op": _clip(g.covering_cpu_op),
                 "call_stack": _clip(g.call_stack),
+                **(
+                    {"in_dataloader": True}
+                    if dl_spans and any(s < g.end_us and e > g.start_us for s, e in dl_spans)
+                    else {}
+                ),
             }
             for g in top_gaps
         ],
@@ -286,10 +295,11 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
         system = (
             "你是 PyTorch 性能优化助手。请扫一遍给出的诊断数据，用最简短、通俗的大白话给出修改建议。\n"
             "要求：\n"
-            f"1. 最多输出 {max_suggestions} 条最值得改的建议（按收益从大到小）；明显重叠的瓶颈合并成一条，别重复算收益。\n"
-            "2. 每条尽量短小直白（每项 1 句话），少用黑话，直接说清楚：卡在哪、怎么改、大概省多少时间。\n"
-            "3. 严格遵守数据里的 anti_recommendations，绝不编造数据里没有的文件或数字。\n"
-            '4. 只返回如下 JSON（不要多余解释）：\n'
+            f"1. 最多输出 {max_suggestions} 条最值得改的建议（按收益从大到小）；同一块空闲/通信（例如标了 in_dataloader 的空泡）合并成一条，绝不拆开重复算。\n"
+            "2. 预计省时必须守预算：空闲类合计 <= window.idle_ms，通信类 <= window.exposed_comm_ms，全部合计 < window.total_ms。\n"
+            "3. 每条尽量短小直白（每项 1 句话），少用黑话，优先指出 top_idle_gaps/top_ops 里的具体函数或算子，直接说清：卡在哪、怎么改、大概省多少时间。\n"
+            "4. 严格遵守数据里的 anti_recommendations，绝不编造数据里没有的文件或数字。\n"
+            '5. 只返回如下 JSON（不要多余解释）：\n'
             '{"summary":"一句话说明整体主要慢在哪","suggestions":[{"title":"简短标题","problem":"一句话说清卡在哪","action":"一句话说清具体改什么","expected_gain":"预计省 ~XXms"}]}'
         )
         user = f"诊断数据：\n{payload_str}"
@@ -298,10 +308,11 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
             "You are a PyTorch performance assistant. Scan the diagnosis digest once and give the simplest, "
             "shortest, plain-language fix suggestions.\n"
             "Rules:\n"
-            f"1. Return at most {max_suggestions} highest-impact suggestions; merge overlapping issues instead of double-counting gains.\n"
-            "2. Keep every field to 1 short plain sentence: where it stalls, what to change, and rough time saved.\n"
-            "3. Respect any `anti_recommendations` and never invent numbers or files not in the data.\n"
-            "4. Return strict JSON only:\n"
+            f"1. Return at most {max_suggestions} highest-impact suggestions; merge overlapping issues (e.g. gaps flagged `in_dataloader`) into one item instead of double-counting.\n"
+            "2. Respect `window` budgets: idle-related gains <= `window.idle_ms`, comm-related <= `window.exposed_comm_ms`, total < `window.total_ms`.\n"
+            "3. Keep every field to 1 short plain sentence naming the specific function/op from `top_idle_gaps`/`top_ops`: where it stalls, what to change, and rough time saved.\n"
+            "4. Respect any `anti_recommendations` and never invent numbers or files not in the data.\n"
+            "5. Return strict JSON only:\n"
             '{"summary":"One-sentence bottom line","suggestions":[{"title":"Short title","problem":"1-sentence bottleneck","action":"1-sentence concrete change","expected_gain":"~XXms saved"}]}'
         )
         user = f"Diagnosis digest:\n{payload_str}"
