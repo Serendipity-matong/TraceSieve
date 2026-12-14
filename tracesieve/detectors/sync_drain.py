@@ -15,11 +15,13 @@ class SyncDrainDetector(BaseDetector):
 
     def detect(self, ir: UnifiedTraceIR) -> List[Finding]:
         ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
+        dl_spans = ir.dataloader_profile.main_wait_spans
         sync_gaps = [
             g
             for g in ir.idle_gaps
             if (g.drain_type == "sync_drain" or g.sync_call_name is not None)
             and not overlaps_any_span(g.start_us, g.end_us, ckpt_spans)
+            and not overlaps_any_span(g.start_us, g.end_us, dl_spans)
         ]
         if not sync_gaps:
             return []

@@ -28,6 +28,8 @@ def normalize_frame_name(name: str) -> str:
 
 def is_wrapper_frame(name: str) -> bool:
     """Return True for CPython/PyTorch wrapper frames that should be penetrated when locating user call sites."""
+    if name == "<built-in function collect>":
+        return False
     return any(name.startswith(prefix) for prefix in _SKIP_FRAME_PREFIXES)
 
 

@@ -48,11 +48,17 @@ class LaunchOverheadDetector(BaseDetector):
 
         est_gain_ms = (0.60 * eff_us) / 1000.0
 
+        coarse_gaps = [g for g in starved_gaps if g.dur_us >= 50_000.0]
+        coarse_us = sum(g.dur_us for g in coarse_gaps)
+        is_coarse_host_stall = bool(coarse_gaps) and coarse_us >= 0.50 * starved_us
+
         by_label_us: Dict[str, float] = defaultdict(float)
         by_culprit_us: Dict[str, float] = defaultdict(float)
+        culprit_pool = coarse_gaps if is_coarse_host_stall else starved_gaps
         for g in starved_gaps:
             by_label_us[g.label] += g.dur_us
-            culprit = g.covering_cpu_op or g.call_stack or "<untraced python/host>"
+        for g in culprit_pool:
+            culprit = g.call_stack or g.covering_cpu_op or "<untraced python/host>"
             by_culprit_us[culprit] += g.dur_us
 
         top_culprits = [
@@ -68,7 +74,43 @@ class LaunchOverheadDetector(BaseDetector):
         # Check whether operator shapes are predominantly static (safe for CUDA Graphs / reduce-overhead)
         static_shape_friendly = _is_mostly_static_shapes(ir)
 
-        if static_shape_friendly:
+        if is_coarse_host_stall:
+            title = (
+                f"Long host CPU blocking stalls leaving GPU idle "
+                f"({coarse_us/1000:.2f}ms across {len(coarse_gaps)} stalls, {share*100:.1f}% of step)"
+            )
+            summary = (
+                f"Detected {len(coarse_gaps)} long (>=50ms) host CPU blocking stalls totaling "
+                f"{coarse_us/1000:.2f}ms (out of {starved_us/1000:.2f}ms non-sync idle, {share*100:.1f}% of window); "
+                f"top host blockers: {', '.join(top_culprits[:2])}."
+            )
+            root_cause = (
+                "A small number of long host-side blocking calls (e.g., runtime JIT compilation, "
+                "CPU preprocessing/IO, CPU collectives like Gloo, or Python GC) stalled the main thread "
+                "for tens of milliseconds to seconds while the GPU sat idle."
+            )
+            recs = [
+                "Inspect the top host blocking call sites and move them off the hot step (e.g., pre-compile/warm up JIT kernels before timing, offload CPU preprocessing to async workers, or switch CPU collectives to GPU NCCL/RCCL).",
+                "Avoid triggering synchronous Python GC or heavy host-side metadata builds inside the step loop.",
+            ]
+            anti_recs = [
+                "Do not expect static CUDA Graphs or `torch.compile` alone to eliminate long (>=50ms) host CPU blocking stalls; remove or offload the blocking host call first.",
+            ]
+        elif static_shape_friendly:
+            title = (
+                f"CPU dispatch / launch starvation leaving GPU idle "
+                f"({starved_us/1000:.2f}ms, {share*100:.1f}% of step)"
+            )
+            summary = (
+                f"Detected {len(starved_gaps)} host-starved GPU idle gaps totaling "
+                f"{starved_us/1000:.2f}ms ({share*100:.1f}% of window, median gap {median_gap_us}us), "
+                f"not caused by explicit sync drains or DataLoader waits."
+            )
+            root_cause = (
+                "The host CPU cannot enqueue GPU kernels fast enough to keep the CUDA stream "
+                "saturated — typical of small-model eager execution, heavy Python/dispatcher "
+                "overhead, or many microsecond-scale kernels."
+            )
             recs = [
                 "Enable `torch.compile(model, mode='reduce-overhead')` to fuse small ops and automatically capture CUDA Graphs.",
                 "Capture the steady-state forward/backward loop in static CUDA Graphs (`torch.cuda.CUDAGraph`) to eliminate per-kernel CPU launch latency.",
@@ -76,6 +118,20 @@ class LaunchOverheadDetector(BaseDetector):
             ]
             anti_recs = []
         else:
+            title = (
+                f"CPU dispatch / launch starvation leaving GPU idle "
+                f"({starved_us/1000:.2f}ms, {share*100:.1f}% of step)"
+            )
+            summary = (
+                f"Detected {len(starved_gaps)} host-starved GPU idle gaps totaling "
+                f"{starved_us/1000:.2f}ms ({share*100:.1f}% of window, median gap {median_gap_us}us), "
+                f"not caused by explicit sync drains or DataLoader waits."
+            )
+            root_cause = (
+                "The host CPU cannot enqueue GPU kernels fast enough to keep the CUDA stream "
+                "saturated — typical of small-model eager execution, heavy Python/dispatcher "
+                "overhead, or many microsecond-scale kernels."
+            )
             recs = [
                 "Dynamic input shapes are present: standardize/bucket tensor shapes first (padding + masking or length bucketing) before enabling CUDA Graphs.",
                 "Try `torch.compile(model, dynamic=True)` to reduce Python dispatch overhead without excessive recompilations.",
@@ -89,18 +145,11 @@ class LaunchOverheadDetector(BaseDetector):
             Finding(
                 id="LAUNCH_OVERHEAD_1",
                 category="LAUNCH_OVERHEAD",
-                title=(
-                    f"CPU dispatch / launch starvation leaving GPU idle "
-                    f"({starved_us/1000:.2f}ms, {share*100:.1f}% of step)"
-                ),
+                title=title,
                 severity=classify_severity(est_gain_ms, ir.step_summary.total_time_ms),
                 estimated_step_gain_ms=round(est_gain_ms, 2),
                 critical_path_backed=cp_backed,
-                summary=(
-                    f"Detected {len(starved_gaps)} host-starved GPU idle gaps totaling "
-                    f"{starved_us/1000:.2f}ms ({share*100:.1f}% of window, median gap {median_gap_us}us), "
-                    f"not caused by explicit sync drains or DataLoader waits."
-                ),
+                summary=summary,
                 evidence={
                     "starved_idle_ms": round(starved_us / 1000.0, 2),
                     "starved_idle_pct": round(share * 100.0, 1),
@@ -109,12 +158,11 @@ class LaunchOverheadDetector(BaseDetector):
                     "breakdown_ms": breakdown_ms,
                     "top_culprit_ops": top_culprits,
                     "static_shape_friendly": static_shape_friendly,
+                    "is_coarse_host_stall": is_coarse_host_stall,
+                    "coarse_stall_count": len(coarse_gaps),
+                    "coarse_stall_ms": round(coarse_us / 1000.0, 2),
                 },
-                root_cause=(
-                    "The host CPU cannot enqueue GPU kernels fast enough to keep the CUDA stream "
-                    "saturated — typical of small-model eager execution, heavy Python/dispatcher "
-                    "overhead, or many microsecond-scale kernels."
-                ),
+                root_cause=root_cause,
                 recommendations=recs,
                 anti_recommendations=anti_recs,
             )

@@ -578,3 +578,82 @@ def test_batch4_detector_thresholds_dedup_and_multistep_cp_regressions() -> None
     assert {f.id for f in comm_findings} == {"STRAGGLER_COMM_1", "STRAGGLER_COMM_SKEW"}
     f1 = next(f for f in comm_findings if f.id == "STRAGGLER_COMM_1")
     assert f1.critical_path_backed is False
+
+
+def test_host_stall_attribution_sync_gate_and_coarse_launch_separation() -> None:
+    """Brief syncs before long host stalls must not hijack gaps; dominant inner spans and coarse stalls surface cleanly."""
+    from tracesieve.detectors.launch_overhead import LaunchOverheadDetector
+    from tracesieve.detectors.sync_drain import SyncDrainDetector
+    from tracesieve.reporting.i18n import localize_finding
+    from tracesieve.schema import DataLoaderProfile, IdleGapRecord, StepSummary, UnifiedTraceIR
+
+    # 1. Timeline: brief 10us cudaStreamSynchronize at gap start followed by 100ms inner GC/scipy stall
+    #    plus a background thread `threading.py: wait` on another pid.
+    events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 100, "tid": 1, "ts": 0.0, "dur": 120_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 100, "tid": 1, "ts": 100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "k1", "pid": 0, "tid": 7, "ts": 120.0, "dur": 1_000.0, "args": {"correlation": 1, "stream": 7}},
+        # Brief 10us sync right at end of k1 (1120)
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamSynchronize", "pid": 100, "tid": 1, "ts": 1_115.0, "dur": 10.0},
+        # Dominant inner host stall inside [1120, 101120] (does NOT enclose gap start/end)
+        {"ph": "X", "cat": "python_function", "name": "train.py(40): preprocess", "pid": 100, "tid": 1, "ts": 2_000.0, "dur": 95_000.0},
+        {"ph": "X", "cat": "python_function", "name": "<built-in function collect>", "pid": 100, "tid": 1, "ts": 5_000.0, "dur": 85_000.0},
+        # Tiny 5us cpu_op at edge of gap must not win over dominant host span
+        {"ph": "X", "cat": "cpu_op", "name": "aten::to", "pid": 100, "tid": 1, "ts": 1_120.0, "dur": 5.0},
+        # Background worker pid span must not override main_pid
+        {"ph": "X", "cat": "python_function", "name": "threading.py(359): wait", "pid": 999, "tid": 2, "ts": 0.0, "dur": 120_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 100, "tid": 1, "ts": 101_100.0, "dur": 10.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "kernel", "name": "k2", "pid": 0, "tid": 7, "ts": 101_120.0, "dur": 1_000.0, "args": {"correlation": 2, "stream": 7}},
+    ]
+    tl = analyze_timeline(events)
+    assert len(tl.idle_gaps) == 1
+    g = tl.idle_gaps[0]
+    assert g.drain_type == "starved"
+    assert g.sync_call_name is None
+    assert g.label == "CPU_OP_DOMINATED"
+    assert "<built-in function collect>" in (g.call_stack or "")
+    assert "threading.py" not in (g.call_stack or "")
+
+    # 2. SyncDrainDetector must exclude gaps overlapping DataLoader wait spans
+    ir_sync_dl = UnifiedTraceIR(
+        source_paths=["dl_sync.json"],
+        step_summary=StepSummary(total_time_us=200_000.0, true_idle_us=100_000.0),
+        dataloader_profile=DataLoaderProfile(main_wait_spans=[(10_000.0, 110_000.0)]),
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=0,
+                start_us=10_000.0,
+                end_us=110_000.0,
+                dur_us=100_000.0,
+                label="RUNTIME_DOMINATED",
+                drain_type="sync_drain",
+                sync_call_name="cudaDeviceSynchronize",
+            )
+        ],
+    )
+    assert SyncDrainDetector().detect(ir_sync_dl) == []
+
+    # 3. LaunchOverheadDetector marks >=50ms coarse host stalls and warns against blind CUDA Graphs
+    ir_coarse = UnifiedTraceIR(
+        source_paths=["jit.json"],
+        step_summary=StepSummary(total_time_us=200_000.0, true_idle_us=120_000.0),
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=0,
+                start_us=0.0,
+                end_us=120_000.0,
+                dur_us=120_000.0,
+                label="CPU_OP_DOMINATED",
+                drain_type="starved",
+                covering_cpu_op="vllm::fp8_gemm_nt_op",
+                call_stack="deep_gemm.py(197): fp8_gemm_nt",
+            )
+        ],
+    )
+    lo = LaunchOverheadDetector().detect(ir_coarse)
+    assert len(lo) == 1
+    assert lo[0].evidence["is_coarse_host_stall"] is True
+    assert lo[0].anti_recommendations
+    zh_title, _, _, _, zh_anti = localize_finding(lo[0], "zh")
+    assert "主机 CPU 长时间阻塞" in zh_title
+    assert zh_anti

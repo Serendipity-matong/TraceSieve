@@ -381,6 +381,24 @@ def _zh_launch_overhead(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, str, 
     med_us = float(ev.get("median_gap_us", 0.0))
     static_ok = bool(ev.get("static_shape_friendly", True))
 
+    if ev.get("is_coarse_host_stall"):
+        coarse_cnt = int(ev.get("coarse_stall_count", 0))
+        coarse_ms = float(ev.get("coarse_stall_ms", idle_ms))
+        culprits = ev.get("top_culprit_ops") or []
+        culprit_note = f"主要阻塞点：{', '.join(culprits[:2])}。" if culprits else ""
+        title = f"主机 CPU 长时间阻塞导致 GPU 空等（{coarse_cnt} 次共 {coarse_ms:.2f}ms，占窗口 {pct:.1f}%）"
+        summary = (
+            f"检测到 {coarse_cnt} 段超长（>=50ms）主机侧阻塞空泡，共 {coarse_ms:.2f}ms"
+            f"（占非同步总空闲 {idle_ms:.2f}ms / 窗口 {pct:.1f}%）。{culprit_note}"
+        )
+        root_cause = "少数耗时极长的主机侧阻塞调用（如运行时 JIT 编译、CPU 预处理/IO、Gloo 等 CPU 集合通信或 Python GC）卡住主线程，导致 GPU 长时间闲置。"
+        recs = [
+            "定位上述主要阻塞调用并将其移出热循环（例如提前预编译/预热 JIT kernel、将 CPU 预处理异步化或移至后台 worker、将 CPU 集合通信切到 GPU NCCL/RCCL）。",
+            "避免在训练/推理步循环内触发同步 Python GC 或繁重的主机端元数据构建。",
+        ]
+        anti = ["不要指望静态 CUDA Graph 或 `torch.compile` 解决长耗时（>=50ms）主机 CPU 阻塞，应先移除或异步化对应阻塞调用。"]
+        return title, summary, root_cause, recs, anti
+
     title = f"CPU 调度/发射瓶颈导致 GPU 饿死（{idle_ms:.2f}ms，占窗口 {pct:.1f}%）"
     summary = (
         f"检测到 {cnt} 段非同步、非 DataLoader 导致的主机侧饿死空泡，累计 {idle_ms:.2f}ms"

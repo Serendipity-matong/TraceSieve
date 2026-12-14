@@ -74,6 +74,77 @@ def _pick_call_site(
     return " -> ".join(reversed(picked))
 
 
+def _pick_gap_call_site(
+    active_py: List[Tuple[float, float, float, str, bool, bool]],
+    start: float,
+    end: float,
+) -> str:
+    """Pick the most specific host span explaining an idle gap `[start, end]`.
+
+    Prefers spans from the main process (`is_main_pid=True`) that occupy at least
+    30% of the gap (catching dominant inner calls like `scipy.zoom`, `gloo:all_reduce`,
+    Triton compile, or `gc.collect`), falling back to strictly enclosing spans.
+    """
+    dur = max(1.0, end - start)
+    main_spans = [pf for pf in active_py if pf[5]]
+    pool = main_spans if main_spans else active_py
+
+    dom_matches: List[Tuple[float, float, str]] = []
+    enc_matches: List[Tuple[float, str]] = []
+    fallback: Optional[Tuple[float, str]] = None
+    for pts, pend, pdur, clean_name, is_wrap, _is_main in pool:
+        ov = min(pend, end) - max(pts, start)
+        if ov <= 0.0:
+            continue
+        is_dom = ov >= 0.30 * dur
+        is_enc = pts <= start + 1.0 and pend >= end - 1.0
+        if is_wrap:
+            if (is_dom or is_enc) and (fallback is None or pdur < fallback[0]):
+                fallback = (pdur, clean_name)
+            continue
+        if is_dom:
+            dom_matches.append((pdur, -ov, clean_name))
+        if is_enc:
+            enc_matches.append((pdur, clean_name))
+
+    if dom_matches:
+        dom_matches.sort(key=lambda x: (x[0], x[1]))
+        picked = dedup_frames([m[2] for m in dom_matches])[:2]
+        return " -> ".join(reversed(picked))
+    if enc_matches:
+        enc_matches.sort(key=lambda x: x[0])
+        picked = dedup_frames([m[1] for m in enc_matches])[:2]
+        return " -> ".join(reversed(picked))
+    return fallback[1] if fallback else "<top-level>"
+
+
+def _pick_gap_cpu_op(
+    active_ops: List[Tuple[float, float, float, str]],
+    start: float,
+    end: float,
+) -> Optional[str]:
+    """Pick the most specific `cpu_op` that meaningfully overlaps `[start, end]`."""
+    if not active_ops:
+        return None
+    dur = max(1.0, end - start)
+    dom: List[Tuple[float, float, str]] = []
+    best_any: Optional[Tuple[float, float, str]] = None
+    for ots, oend, odur, oname in active_ops:
+        ov = min(oend, end) - max(ots, start)
+        if ov <= 0.0:
+            continue
+        if ov >= 0.25 * dur:
+            dom.append((odur, -ov, oname))
+        if best_any is None or ov > best_any[0]:
+            best_any = (ov, odur, oname)
+    if dom:
+        dom.sort(key=lambda x: (x[0], x[1]))
+        return dom[0][2]
+    if best_any is not None and (best_any[0] >= 0.10 * dur or dur <= 500.0):
+        return best_any[2]
+    return None
+
+
 def _resolve_enclosing_py_sweep(
     targets: List[RuntimeEvent],
     prepared_py: List[Tuple[str, str, float, float, float, str, bool]],
@@ -244,6 +315,7 @@ def analyze_timeline(
             other_rt_events,
             idx.cpu_ops,
             idx.host_spans,
+            main_pid=idx.main_pid,
         )
     return res
 
@@ -258,6 +330,7 @@ def _classify_gaps_sweep(
     other_rt_events: List[Tuple[float, float, str]],
     cpu_ops: List[CpuOpEvent],
     host_spans: List[HostSpanEvent],
+    main_pid: Optional[str] = None,
 ) -> List[IdleGapRecord]:
     """Classify all sorted, non-overlapping GPU idle gaps in O(G + E log E)."""
     prepared_py = _prepare_py_frames(host_spans)
@@ -272,7 +345,10 @@ def _classify_gaps_sweep(
         key=lambda x: x[0],
     )
     sorted_py = sorted(
-        ((pts, pend, pdur, clean_name, is_wrap) for _pid, _tid, pts, pend, pdur, clean_name, is_wrap in prepared_py),
+        (
+            (pts, pend, pdur, clean_name, is_wrap, (main_pid is None or pid == main_pid))
+            for pid, _tid, pts, pend, pdur, clean_name, is_wrap in prepared_py
+        ),
         key=lambda x: (x[0], -x[2]),
     )
     sorted_ops = sorted(
@@ -286,7 +362,7 @@ def _classify_gaps_sweep(
     busy_ends = [b[1] for b in gpu_busy_intervals]
 
     active_sync: List[Tuple[float, float, str, Optional[str], str]] = []
-    active_py: List[Tuple[float, float, float, str, bool]] = []
+    active_py: List[Tuple[float, float, float, str, bool, bool]] = []
     active_ops: List[Tuple[float, float, float, str]] = []
     active_other_rt: List[Tuple[float, float, str]] = []
     si = pi = ci = gi = ri = 0
@@ -311,12 +387,12 @@ def _classify_gaps_sweep(
         if active_sync:
             active_sync = [se for se in active_sync if se[1] >= start - 50.0]
 
-        while pi < np and sorted_py[pi][0] <= start + 1.0:
-            if sorted_py[pi][1] >= start - 1.0:
+        while pi < np and sorted_py[pi][0] < end:
+            if sorted_py[pi][1] > start:
                 active_py.append(sorted_py[pi])
             pi += 1
         if active_py:
-            active_py = [pf for pf in active_py if pf[1] >= start - 1.0]
+            active_py = [pf for pf in active_py if pf[1] > start]
 
         while ci < nc and sorted_ops[ci][0] <= end:
             if sorted_ops[ci][1] >= start:
@@ -332,8 +408,8 @@ def _classify_gaps_sweep(
         if active_other_rt:
             active_other_rt = [r for r in active_other_rt if r[1] >= start]
 
-        covering_py = _pick_call_site(active_py, end) if active_py else "<top-level>"
-        covering_op = min(active_ops, key=lambda x: x[2])[3] if active_ops else None
+        covering_py = _pick_gap_call_site(active_py, start, end) if active_py else "<top-level>"
+        covering_op = _pick_gap_cpu_op(active_ops, start, end)
 
         # Case A: Queued GPU stream wait — host already enqueued the next kernel,
         # so the GPU stalled on an upstream stream/event dependency (`submit_latency` dominates).
@@ -379,11 +455,16 @@ def _classify_gaps_sweep(
             if se[1] <= start and prev_busy_start is not None and prev_busy_start >= se[1]:
                 # An entire GPU busy interval ran after this sync finished -> cannot blame this later gap
                 continue
+            ov = max(0.0, min(se[1], end) - max(se[0], start))
             if se[2] in _TIMING_GATED_MEMCPY_NAMES:
                 se_dur = se[1] - se[0]
-                ov = max(0.0, min(se[1], end) - max(se[0], start))
                 if se_dur < 50.0 or ov < 0.30 * dur:
                     continue
+            elif dur > 5_000.0 and ov < 0.25 * dur:
+                # A brief sync finishing right before a long (>5ms) host CPU stall
+                # (e.g. scipy preprocessing, Gloo sync, DataLoader sleep) did not cause
+                # the entire multi-millisecond stall after it returned.
+                continue
             matched_sync = se
             break
 
