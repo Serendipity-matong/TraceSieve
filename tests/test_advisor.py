@@ -175,13 +175,24 @@ def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeyp
         ],
     )
     rep.ir.op_aggregates[0].kernel_breakdown = [
-        KernelMatchStat(kernel_name="x" * 300, count=10, total_us=35_000.0, exec_path="tensor_core")
+        KernelMatchStat(kernel_name="x" * 300, count=10, total_us=25_000.0, exec_path="tensor_core"),
+        KernelMatchStat(kernel_name="silu_and_mul_kernel", count=10, total_us=6_000.0, exec_path="other"),
+        KernelMatchStat(kernel_name="fp8_quant_kernel", count=10, total_us=4_000.0, exec_path="other"),
+        KernelMatchStat(kernel_name="fourth_kernel_clipped", count=1, total_us=100.0, exec_path="other"),
     ]
     digest = build_diagnosis_digest(rep)
+    assert digest["window"]["backend"] == "cuda"
     assert digest["top_idle_gaps"][0]["rel_start_ms"] == 0.0
     assert digest["top_idle_gaps"][0]["rel_end_ms"] == 40.0
     assert digest["scalar_compute_paths"][0]["family"] == "gemm"
-    assert len(digest["top_ops"][0]["top_kernel"]) <= 160
+    assert len(digest["top_ops"][0]["top_kernels"]) == 3
+    assert len(digest["top_ops"][0]["top_kernels"][0]["name"]) <= 100
+    assert digest["top_ops"][0]["top_kernels"][1]["name"] == "silu_and_mul_kernel"
+
+    # ROCm backend inference from hip/rccl/rocblas markers
+    rep_rocm = _sample_report()
+    rep_rocm.ir.idle_gaps[0].sync_call_name = "hipStreamSynchronize"
+    assert build_diagnosis_digest(rep_rocm)["window"]["backend"] == "rocm"
 
     # 3. <think> block with braces must not break JSON parsing; EN uses ASCII colon and English fallback title
     class FakeThinkingClient:

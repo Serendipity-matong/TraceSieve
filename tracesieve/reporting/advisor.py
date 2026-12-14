@@ -181,6 +181,36 @@ class OpenAICompatClient:
         return str(content or "").strip()
 
 
+_ROCM_MARKERS = ("rocm", "rocblas", "hipblas", "miopen", "rccl", "hip", "ck_", "gfx9")
+_CUDA_MARKERS = ("cuda", "cublas", "cudnn", "nccl", "cutlass", "ampere_", "hopper_", "sm80", "sm90")
+
+
+def _infer_gpu_backend(report: DiagnosisReport) -> str:
+    """Infer `'rocm'`, `'cuda'`, or `'unknown'` purely from `DiagnosisReport` fields."""
+    ir = report.ir
+    samples: List[str] = []
+    for fam in ir.compute_path_profile.families:
+        if fam.backend:
+            samples.append(fam.backend.lower())
+    if ir.straggler_info.worst_collective_name:
+        samples.append(ir.straggler_info.worst_collective_name.lower())
+    for g in ir.idle_gaps[:20]:
+        if g.sync_call_name:
+            samples.append(g.sync_call_name.lower())
+        if g.top_runtime:
+            samples.append(g.top_runtime.lower())
+    for op in ir.op_aggregates[:12]:
+        for k in op.kernel_breakdown[:3]:
+            samples.append(k.kernel_name.lower())
+
+    blob = " ".join(samples)
+    if any(m in blob for m in _ROCM_MARKERS):
+        return "rocm"
+    if any(m in blob for m in _CUDA_MARKERS):
+        return "cuda"
+    return "unknown"
+
+
 def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
     """Compress `DiagnosisReport` into a compact, high-signal JSON payload for a single LLM pass."""
     ir = report.ir
@@ -208,6 +238,7 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
 
     return {
         "window": {
+            "backend": _infer_gpu_backend(report),
             "ranks": ir.capabilities.num_ranks,
             "focus_rank": ir.primary_rank,
             "total_ms": round(s.total_time_ms, 2),
@@ -265,7 +296,14 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
                 "gpu_ms": round(o.total_gpu_us / 1000.0, 2),
                 "cp_gpu_ms": round(o.cp_gpu_us / 1000.0, 2),
                 "shapes": o.sample_shapes[:2],
-                "top_kernel": _clip(o.kernel_breakdown[0].kernel_name) if o.kernel_breakdown else None,
+                "top_kernels": [
+                    {
+                        "name": _clip(k.kernel_name, 100),
+                        "calls": k.count,
+                        "ms": round(k.total_us / 1000.0, 2),
+                    }
+                    for k in o.kernel_breakdown[:3]
+                ],
             }
             for o in top_ops
         ],
@@ -297,7 +335,7 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
             "要求：\n"
             f"1. 最多输出 {max_suggestions} 条最值得改的建议（按收益从大到小）；同一块空闲/通信（例如标了 in_dataloader 的空泡）合并成一条，绝不拆开重复算。\n"
             "2. 预计省时必须守预算：空闲类合计 <= window.idle_ms，通信类 <= window.exposed_comm_ms，全部合计 < window.total_ms。\n"
-            "3. 每条尽量短小直白（每项 1 句话），少用黑话，优先指出 top_idle_gaps/top_ops 里的具体函数或算子，直接说清：卡在哪、怎么改、大概省多少时间。\n"
+            "3. 每条尽量短小直白（每项 1 句话），少用黑话，优先指出 top_idle_gaps/top_ops 里的具体函数或算子，直接说清：卡在哪、怎么改、大概省多少时间；术语随 window.backend（rocm 用 HIP Graph/RCCL/MIOpen，cuda 用 CUDA Graph/NCCL/cuDNN）。\n"
             "4. 严格遵守数据里的 anti_recommendations，绝不编造数据里没有的文件或数字。\n"
             '5. 只返回如下 JSON（不要多余解释）：\n'
             '{"summary":"一句话说明整体主要慢在哪","suggestions":[{"title":"简短标题","problem":"一句话说清卡在哪","action":"一句话说清具体改什么","expected_gain":"预计省 ~XXms"}]}'
@@ -310,7 +348,7 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
             "Rules:\n"
             f"1. Return at most {max_suggestions} highest-impact suggestions; merge overlapping issues (e.g. gaps flagged `in_dataloader`) into one item instead of double-counting.\n"
             "2. Respect `window` budgets: idle-related gains <= `window.idle_ms`, comm-related <= `window.exposed_comm_ms`, total < `window.total_ms`.\n"
-            "3. Keep every field to 1 short plain sentence naming the specific function/op from `top_idle_gaps`/`top_ops`: where it stalls, what to change, and rough time saved.\n"
+            "3. Keep every field to 1 short plain sentence naming the specific function/op from `top_idle_gaps`/`top_ops`: where it stalls, what to change, and rough time saved; match hardware terms to `window.backend` (HIP Graph/RCCL on rocm; CUDA Graph/NCCL on cuda).\n"
             "4. Respect any `anti_recommendations` and never invent numbers or files not in the data.\n"
             "5. Return strict JSON only:\n"
             '{"summary":"One-sentence bottom line","suggestions":[{"title":"Short title","problem":"1-sentence bottleneck","action":"1-sentence concrete change","expected_gain":"~XXms saved"}]}'
