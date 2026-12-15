@@ -273,6 +273,42 @@ def analyze_timeline(
         win_start = min(win_start, dataloader_intervals[0][0])
         win_end = max(win_end, dataloader_intervals[-1][1])
 
+    # Extend `win_end` to capture trailing host work (e.g. end-of-step Python GC or
+    # CPU post-processing) running inside the final ProfilerStep after the last GPU op.
+    last_gpu_end = all_gpu_intervals[-1][1]
+    trailing_step_end = win_end
+    for sp in idx.host_spans:
+        if sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep"):
+            if (idx.main_pid is None or sp.pid == idx.main_pid) and sp.ts <= last_gpu_end < sp.end:
+                if sp.end > trailing_step_end:
+                    trailing_step_end = sp.end
+    for op in idx.cpu_ops:
+        if op.name.startswith("ProfilerStep"):
+            if (idx.main_pid is None or op.pid == idx.main_pid) and op.ts <= last_gpu_end < op.end:
+                if op.end > trailing_step_end:
+                    trailing_step_end = op.end
+    if trailing_step_end > win_end + 5.0:
+        active_tail_end = win_end
+        for sp in idx.host_spans:
+            if sp.name.startswith("ProfilerStep"):
+                continue
+            if idx.main_pid is not None and sp.pid != idx.main_pid:
+                continue
+            if sp.ts < trailing_step_end and sp.end > win_end + 5.0:
+                cand = min(sp.end, trailing_step_end)
+                if cand > active_tail_end:
+                    active_tail_end = cand
+        for op in idx.cpu_ops:
+            if op.name.startswith("ProfilerStep"):
+                continue
+            if idx.main_pid is not None and op.pid != idx.main_pid:
+                continue
+            if op.ts < trailing_step_end and op.end > win_end + 5.0:
+                cand = min(op.end, trailing_step_end)
+                if cand > active_tail_end:
+                    active_tail_end = cand
+        win_end = max(win_end, active_tail_end)
+
     total_us = max(0.0, win_end - win_start)
     busy_us = sum(e - s for s, e in all_gpu_intervals)
     comp_us = sum(e - s for s, e in comp_merged)

@@ -657,3 +657,17 @@ def test_host_stall_attribution_sync_gate_and_coarse_launch_separation() -> None
     zh_title, _, _, _, zh_anti = localize_finding(lo[0], "zh")
     assert "主机 CPU 长时间阻塞" in zh_title
     assert zh_anti
+
+    # 4. Trailing end-of-step Python GC inside the final ProfilerStep must be captured (not clipped)
+    gc_tail_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 100, "tid": 1, "ts": 0.0, "dur": 100_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 100, "tid": 1, "ts": 100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 120.0, "dur": 20_000.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "python_function", "name": "train.py(88): step_end", "pid": 100, "tid": 1, "ts": 22_000.0, "dur": 75_000.0},
+        {"ph": "X", "cat": "python_function", "name": "<built-in function collect>", "pid": 100, "tid": 1, "ts": 23_000.0, "dur": 70_000.0},
+    ]
+    tl_gc = analyze_timeline(gc_tail_events)
+    assert tl_gc.step_summary.total_time_us >= 95_000.0
+    assert len(tl_gc.idle_gaps) == 1
+    assert tl_gc.idle_gaps[0].dur_us >= 75_000.0
+    assert "<built-in function collect>" in (tl_gc.idle_gaps[0].call_stack or "")
