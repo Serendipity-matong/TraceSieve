@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -45,6 +46,8 @@ class LLMConfig:
     timeout_s: float = 45.0
     temperature: float = 0.2
     max_tokens: int = 1024
+    max_retries: int = 1
+    retry_backoff_s: float = 0.5
     extra_headers: Dict[str, str] = field(default_factory=dict)
 
     def resolved_api_key(self) -> str:
@@ -88,6 +91,8 @@ class AdviceResult(BaseModel):
     summary: str
     suggestions: List[SimpleSuggestion] = Field(default_factory=list)
     raw_text: str = ""
+    model: Optional[str] = None
+    usage: Dict[str, int] = Field(default_factory=dict)
 
     def to_markdown(self, lang: str = "zh") -> str:
         """Render the concise advice as short, easy-to-read Markdown."""
@@ -117,19 +122,27 @@ class TextCompletionClient(Protocol):
         ...
 
 
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+
 class OpenAICompatClient:
     """Zero-dependency HTTP client for OpenAI-compatible `/chat/completions`."""
 
     def __init__(self, config: Optional[LLMConfig] = None) -> None:
         self.config = config or LLMConfig()
+        self.last_model: Optional[str] = None
+        self.last_usage: Dict[str, int] = {}
 
     def _endpoint_url(self) -> str:
         base = self.config.resolved_base_url()
         return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
     def complete(self, messages: List[Dict[str, str]]) -> str:
+        self.last_model = None
+        self.last_usage = {}
+        req_model = self.config.resolved_model()
         payload = {
-            "model": self.config.resolved_model(),
+            "model": req_model,
             "messages": messages,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
@@ -143,28 +156,33 @@ class OpenAICompatClient:
             headers["Authorization"] = f"Bearer {api_key}"
         headers.update(self.config.extra_headers)
 
-        req = urllib.request.Request(
-            self._endpoint_url(),
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
-                raw_body = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        req_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        endpoint = self._endpoint_url()
+        attempts = 1 + max(0, int(self.config.max_retries))
+        raw_body = ""
+        for attempt in range(attempts):
+            req = urllib.request.Request(endpoint, data=req_bytes, headers=headers, method="POST")
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise LLMClientError(f"LLM HTTP {exc.code} from {self._endpoint_url()}: {err_body}") from exc
-        except urllib.error.URLError as exc:
-            raise LLMClientError(f"LLM network error calling {self._endpoint_url()}: {exc.reason}") from exc
-        except TimeoutError as exc:
-            raise LLMClientError(f"LLM request timed out after {self.config.timeout_s}s") from exc
-        except OSError as exc:
-            raise LLMClientError(f"LLM connection error calling {self._endpoint_url()}: {exc}") from exc
+                with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                if exc.code in _RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                    if self.config.retry_backoff_s > 0:
+                        time.sleep(self.config.retry_backoff_s * (attempt + 1))
+                    continue
+                raise LLMClientError(f"LLM HTTP {exc.code} from {endpoint}: {err_body}") from exc
+            except urllib.error.URLError as exc:
+                raise LLMClientError(f"LLM network error calling {endpoint}: {exc.reason}") from exc
+            except TimeoutError as exc:
+                raise LLMClientError(f"LLM request timed out after {self.config.timeout_s}s") from exc
+            except OSError as exc:
+                raise LLMClientError(f"LLM connection error calling {endpoint}: {exc}") from exc
 
         try:
             data = json.loads(raw_body)
@@ -176,6 +194,14 @@ class OpenAICompatClient:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMClientError(f"LLM response missing `choices`: {raw_body[:300]}")
+        self.last_model = str(data.get("model") or req_model)
+        raw_usage = data.get("usage")
+        if isinstance(raw_usage, dict):
+            self.last_usage = {
+                k: int(raw_usage[k])
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
+            }
         msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
         content = msg.get("content") if isinstance(msg, dict) else ""
         return str(content or "").strip()
@@ -453,4 +479,11 @@ def generate_advice(
         LLMConfig(api_key=api_key, base_url=base_url, model=model, timeout_s=timeout_s)
     )
     raw = active_client.complete(messages)
-    return _parse_advice(raw, max_suggestions=cap, lang=norm_lang)
+    result = _parse_advice(raw, max_suggestions=cap, lang=norm_lang)
+    last_model = getattr(active_client, "last_model", None)
+    last_usage = getattr(active_client, "last_usage", None)
+    if isinstance(last_model, str) and last_model:
+        result.model = last_model
+    if isinstance(last_usage, dict) and last_usage:
+        result.usage = dict(last_usage)
+    return result

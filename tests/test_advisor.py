@@ -296,3 +296,66 @@ def test_cli_advise_flags_and_error_handling(monkeypatch: pytest.MonkeyPatch, ca
     rc3 = cli.main(["analyze", "dummy.json", "--advise"])
     assert rc3 == 1
     assert "network down" in capsys.readouterr().err
+
+
+def test_advisor_retry_on_transient_http_and_usage_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`OpenAICompatClient` retries once on HTTP 429/5xx, skips retry on 401, and exposes model/usage."""
+    import io
+    import urllib.error
+
+    rep = _sample_report()
+    attempts = {"count": 0}
+
+    class FakeOkResp:
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "model": "deepseek-chat-v3",
+                    "usage": {"prompt_tokens": 410, "completion_tokens": 95, "total_tokens": 505},
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"summary":"同步拖慢。","suggestions":[{"title":"降频打印","problem":"每步同步","action":"50步打印一次","expected_gain":"~34ms"}]}'
+                            }
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+        def __enter__(self) -> "FakeOkResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def flaky_urlopen(req, timeout=45.0):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", hdrs=None, fp=io.BytesIO(b"rate limited")
+            )
+        return FakeOkResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", flaky_urlopen)
+    client = OpenAICompatClient(
+        LLMConfig(api_key="sk-test", base_url="https://api.example.com/v1", model="deepseek-chat", retry_backoff_s=0.0)
+    )
+    adv = generate_advice(rep, client=client, lang="zh")
+    assert attempts["count"] == 2
+    assert adv.model == "deepseek-chat-v3"
+    assert adv.usage == {"prompt_tokens": 410, "completion_tokens": 95, "total_tokens": 505}
+    assert adv.suggestions[0].title == "降频打印"
+
+    # 401 Unauthorized must NOT be retried
+    auth_attempts = {"count": 0}
+
+    def auth_fail_urlopen(req, timeout=45.0):
+        auth_attempts["count"] += 1
+        raise urllib.error.HTTPError(
+            req.full_url, 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b"invalid key")
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", auth_fail_urlopen)
+    with pytest.raises(LLMClientError, match="HTTP 401"):
+        client.complete([{"role": "user", "content": "hi"}])
+    assert auth_attempts["count"] == 1
