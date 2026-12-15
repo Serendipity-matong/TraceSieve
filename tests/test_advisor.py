@@ -246,3 +246,53 @@ def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeyp
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=45.0: FakeListResp())
     with pytest.raises(LLMClientError):
         client.complete([{"role": "user", "content": "hi"}])
+
+
+def test_cli_advise_flags_and_error_handling(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """`tracesieve analyze --advise` and `--advise-only` wire `generate_advice` and surface LLM errors cleanly."""
+    from tracesieve import cli
+    from tracesieve.reporting.advisor import AdviceResult, SimpleSuggestion
+
+    rep = _sample_report()
+    monkeypatch.setattr(cli, "analyze_trace", lambda **kwargs: rep)
+
+    fake_advice = AdviceResult(
+        summary="主要卡在每步同步打印 loss。",
+        suggestions=[
+            SimpleSuggestion(
+                title="减少 .item() 同步",
+                problem="每步同步排空 GPU 40ms。",
+                action="改成每 50 步再打印一次。",
+                expected_gain="预计省 ~34ms",
+            )
+        ],
+    )
+    called_kwargs: Dict[str, Any] = {}
+
+    def fake_gen(report: DiagnosisReport, **kwargs: Any) -> AdviceResult:
+        called_kwargs.update(kwargs)
+        return fake_advice
+
+    monkeypatch.setattr(cli, "generate_advice", fake_gen)
+
+    rc = cli.main(["analyze", "dummy.json", "--lang", "zh", "--advise", "--llm-model", "deepseek-chat"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "## AI 简明优化建议" in out
+    assert "减少 .item() 同步" in out
+    assert called_kwargs["model"] == "deepseek-chat"
+    assert called_kwargs["lang"] == "zh"
+
+    rc2 = cli.main(["analyze", "dummy.json", "--lang", "zh", "--advise-only"])
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "**一句话结论**" in out2
+    assert "## AI 简明优化建议" not in out2
+
+    def fail_gen(report: DiagnosisReport, **kwargs: Any) -> AdviceResult:
+        raise LLMClientError("network down")
+
+    monkeypatch.setattr(cli, "generate_advice", fail_gen)
+    rc3 = cli.main(["analyze", "dummy.json", "--advise"])
+    assert rc3 == 1
+    assert "network down" in capsys.readouterr().err

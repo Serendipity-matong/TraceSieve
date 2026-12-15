@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Sequence, Tuple
@@ -10,7 +11,12 @@ import plotly.express as px
 import streamlit as st
 
 from tracesieve.engine import analyze_trace, compare_traces
-from tracesieve.reporting import render_comparison_markdown, render_markdown_report
+from tracesieve.reporting import (
+    LLMClientError,
+    generate_advice,
+    render_comparison_markdown,
+    render_markdown_report,
+)
 
 st.set_page_config(page_title="TraceSieve — PyTorch Trace Diagnosis", layout="wide")
 st.title("TraceSieve — Critical-Path-Aware PyTorch Trace Diagnosis")
@@ -109,6 +115,42 @@ if mode == "Single / Multi-Rank Diagnosis":
                 report.model_dump_json(indent=2),
                 file_name="tracesieve_report.json",
             )
+
+            with st.expander("AI 简明优化建议 / Concise AI Suggestions", expanded=False):
+                c_url, c_model, c_key = st.columns(3)
+                default_url = (
+                    os.environ.get("TRACESIEVE_LLM_BASE_URL")
+                    or os.environ.get("OPENAI_BASE_URL")
+                    or "https://api.openai.com/v1"
+                )
+                default_model = (
+                    os.environ.get("TRACESIEVE_LLM_MODEL")
+                    or os.environ.get("OPENAI_MODEL")
+                    or "gpt-4o-mini"
+                )
+                llm_base_url = c_url.text_input("Base URL", value=default_url)
+                llm_model = c_model.text_input("Model", value=default_model)
+                llm_api_key = c_key.text_input("API Key (optional if env set)", type="password")
+                advice_key = (cur_key, report_lang)
+                if st.button("Generate AI Advice / 生成 AI 建议"):
+                    with st.spinner("Generating concise plain-language suggestions..."):
+                        try:
+                            adv = generate_advice(
+                                report,
+                                api_key=llm_api_key or None,
+                                base_url=llm_base_url or None,
+                                model=llm_model or None,
+                                lang=report_lang,
+                            )
+                            st.session_state["diag_advice"] = adv
+                            st.session_state["diag_advice_key"] = advice_key
+                        except LLMClientError as exc:
+                            st.error(f"AI advice failed: {exc}")
+                if (
+                    st.session_state.get("diag_advice_key") == advice_key
+                    and "diag_advice" in st.session_state
+                ):
+                    st.markdown(st.session_state["diag_advice"].to_markdown(lang=report_lang))
 else:
     col_a, col_b = st.columns(2)
     with col_a:

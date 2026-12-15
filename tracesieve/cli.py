@@ -7,7 +7,12 @@ import sys
 from pathlib import Path
 
 from .engine import analyze_trace, compare_traces
-from .reporting import render_comparison_markdown, render_markdown_report
+from .reporting import (
+    LLMClientError,
+    generate_advice,
+    render_comparison_markdown,
+    render_markdown_report,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,6 +36,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_analyze.add_argument("-o", "--output", type=str, default=None, help="Write Markdown report to file")
     p_analyze.add_argument("--json", dest="json_out", type=str, default=None, help="Write full JSON report to file")
+    p_analyze.add_argument(
+        "--advise",
+        action="store_true",
+        help="Append concise plain-language AI fix suggestions via an OpenAI-compatible LLM",
+    )
+    p_analyze.add_argument(
+        "--advise-only",
+        action="store_true",
+        help="Output only the concise AI fix suggestions instead of the full diagnostic report",
+    )
+    p_analyze.add_argument("--llm-model", type=str, default=None, help="Override LLM model name")
+    p_analyze.add_argument("--llm-base-url", type=str, default=None, help="Override OpenAI-compatible API base URL")
+    p_analyze.add_argument("--llm-api-key", type=str, default=None, help="Override LLM API key (or set TRACESIEVE_LLM_API_KEY)")
 
     p_diff = sub.add_parser("diff", help="Compare baseline vs. optimized PyTorch profiler traces")
     p_diff.add_argument("baseline", help="Baseline trace file or directory")
@@ -60,7 +78,25 @@ def main(argv: list[str] | None = None) -> int:
             annotation=args.annotation,
             enable_critical_path=not args.no_critical_path,
         )
-        md = render_markdown_report(report, lang=args.lang)
+        md = "" if args.advise_only else render_markdown_report(report, lang=args.lang)
+        if args.advise or args.advise_only:
+            try:
+                advice = generate_advice(
+                    report,
+                    api_key=args.llm_api_key,
+                    base_url=args.llm_base_url,
+                    model=args.llm_model,
+                    lang=args.lang,
+                )
+            except LLMClientError as exc:
+                print(f"Error generating AI advice: {exc}", file=sys.stderr)
+                return 1
+            advice_md = advice.to_markdown(lang=args.lang)
+            if args.advise_only:
+                md = advice_md
+            else:
+                heading = "## AI 简明优化建议" if args.lang == "zh" else "## Concise AI Suggestions"
+                md = f"{md.rstrip()}\n\n---\n\n{heading}\n\n{advice_md}\n"
         if args.output:
             Path(args.output).write_text(md, encoding="utf-8")
             print(f"Markdown report written to: {args.output}")
