@@ -223,6 +223,35 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
     top_gaps = sorted(ir.idle_gaps, key=lambda g: g.dur_us, reverse=True)[:6]
     gap_origin_us = min((g.start_us for g in ir.idle_gaps), default=0.0)
     dl_spans = dl.main_wait_spans
+
+    host_stall_acc: Dict[tuple, List[float]] = {}
+    for g in ir.idle_gaps:
+        site = g.call_stack or g.covering_cpu_op or g.sync_call_name or g.top_runtime or "<untraced>"
+        in_dl = bool(dl_spans and any(s < g.end_us and e > g.start_us for s, e in dl_spans))
+        key = (site, g.drain_type, in_dl)
+        bucket = host_stall_acc.get(key)
+        if bucket is None:
+            host_stall_acc[key] = [1.0, g.dur_us, g.dur_us]
+        else:
+            bucket[0] += 1.0
+            bucket[1] += g.dur_us
+            if g.dur_us > bucket[2]:
+                bucket[2] = g.dur_us
+    top_host_stalls = [
+        {
+            "site": _clip(site),
+            "drain_type": drain_type,
+            "count": int(stats[0]),
+            "total_ms": round(stats[1] / 1000.0, 2),
+            "max_ms": round(stats[2] / 1000.0, 2),
+            **({"in_dataloader": True} if in_dl else {}),
+        }
+        for (site, drain_type, in_dl), stats in sorted(
+            host_stall_acc.items(), key=lambda kv: kv[1][1], reverse=True
+        )
+        if stats[1] >= 100.0
+    ][:5]
+
     top_ops = sorted(ir.op_aggregates, key=lambda o: o.cp_gpu_us if cp.succeeded else o.total_gpu_us, reverse=True)[:6]
     scalar_fams = [
         {
@@ -288,6 +317,7 @@ def build_diagnosis_digest(report: DiagnosisReport) -> Dict[str, Any]:
             }
             for g in top_gaps
         ],
+        "top_host_stalls": top_host_stalls or None,
         "top_ops": [
             {
                 "op": _clip(o.op_name),
@@ -335,7 +365,7 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
             "要求：\n"
             f"1. 最多输出 {max_suggestions} 条最值得改的建议（按收益从大到小）；同一块空闲/通信（例如标了 in_dataloader 的空泡）合并成一条，绝不拆开重复算。\n"
             "2. 预计省时必须守预算：空闲类合计 <= window.idle_ms，通信类 <= window.exposed_comm_ms，全部合计 < window.total_ms。\n"
-            "3. 每条尽量短小直白（每项 1 句话），少用黑话，优先指出 top_idle_gaps/top_ops 里的具体函数或算子，直接说清：卡在哪、怎么改、大概省多少时间；术语随 window.backend（rocm 用 HIP Graph/RCCL/MIOpen，cuda 用 CUDA Graph/NCCL/cuDNN）。\n"
+            "3. 每条尽量短小直白（每项 1 句话），少用黑话，优先指出 top_host_stalls/top_idle_gaps/top_ops 里的具体函数或算子，直接说清：卡在哪、怎么改、大概省多少时间；术语随 window.backend（rocm 用 HIP Graph/RCCL/MIOpen，cuda 用 CUDA Graph/NCCL/cuDNN）。\n"
             "4. 严格遵守数据里的 anti_recommendations，绝不编造数据里没有的文件或数字。\n"
             '5. 只返回如下 JSON（不要多余解释）：\n'
             '{"summary":"一句话说明整体主要慢在哪","suggestions":[{"title":"简短标题","problem":"一句话说清卡在哪","action":"一句话说清具体改什么","expected_gain":"预计省 ~XXms"}]}'
@@ -348,7 +378,7 @@ def _build_messages(digest: Dict[str, Any], lang: str, max_suggestions: int) -> 
             "Rules:\n"
             f"1. Return at most {max_suggestions} highest-impact suggestions; merge overlapping issues (e.g. gaps flagged `in_dataloader`) into one item instead of double-counting.\n"
             "2. Respect `window` budgets: idle-related gains <= `window.idle_ms`, comm-related <= `window.exposed_comm_ms`, total < `window.total_ms`.\n"
-            "3. Keep every field to 1 short plain sentence naming the specific function/op from `top_idle_gaps`/`top_ops`: where it stalls, what to change, and rough time saved; match hardware terms to `window.backend` (HIP Graph/RCCL on rocm; CUDA Graph/NCCL on cuda).\n"
+            "3. Keep every field to 1 short plain sentence naming the specific function/op from `top_host_stalls`/`top_idle_gaps`/`top_ops`: where it stalls, what to change, and rough time saved; match hardware terms to `window.backend` (HIP Graph/RCCL on rocm; CUDA Graph/NCCL on cuda).\n"
             "4. Respect any `anti_recommendations` and never invent numbers or files not in the data.\n"
             "5. Return strict JSON only:\n"
             '{"summary":"One-sentence bottom line","suggestions":[{"title":"Short title","problem":"1-sentence bottleneck","action":"1-sentence concrete change","expected_gain":"~XXms saved"}]}'

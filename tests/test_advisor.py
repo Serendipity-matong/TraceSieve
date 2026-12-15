@@ -189,6 +189,21 @@ def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeyp
     assert len(digest["top_ops"][0]["top_kernels"][0]["name"]) <= 100
     assert digest["top_ops"][0]["top_kernels"][1]["name"] == "silu_and_mul_kernel"
 
+    # Aggregated top_host_stalls captures repeated moderate stalls even behind one huge gap
+    rep_stalls = _sample_report()
+    rep_stalls.ir.idle_gaps = [
+        IdleGapRecord(gap_id=0, start_us=0.0, end_us=80_000.0, dur_us=80_000.0, label="CPU_OP_DOMINATED", drain_type="starved", call_stack="jit.py: compile"),
+        *[
+            IdleGapRecord(gap_id=i, start_us=100_000.0 + i * 15_000.0, end_us=110_000.0 + i * 15_000.0, dur_us=10_000.0, label="CPU_OP_DOMINATED", drain_type="starved", call_stack="dp_utils.py: _run_ar -> gloo:all_reduce")
+            for i in range(1, 13)
+        ],
+    ]
+    stalls_digest = build_diagnosis_digest(rep_stalls)["top_host_stalls"]
+    assert stalls_digest[0]["site"] == "dp_utils.py: _run_ar -> gloo:all_reduce"
+    assert stalls_digest[0]["count"] == 12
+    assert stalls_digest[0]["total_ms"] == 120.0
+    assert stalls_digest[1]["site"] == "jit.py: compile"
+
     # ROCm backend inference from hip/rccl/rocblas markers
     rep_rocm = _sample_report()
     rep_rocm.ir.idle_gaps[0].sync_call_name = "hipStreamSynchronize"
