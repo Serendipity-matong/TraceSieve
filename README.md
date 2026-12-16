@@ -29,7 +29,7 @@ TraceSieve is a **100% self-contained, zero-bloat** performance diagnosis engine
 | `SyncDrainDetector` | `SYNC_DRAIN` | Explicit/implicit host-device queue drains (`.item()`, `nonzero`, `cudaFree`/`hipFree`, blocking D2H memcpy) |
 | `CheckpointOverheadDetector` | `CHECKPOINT_OVERHEAD` | Synchronous main-thread model checkpoint saves (D2H + disk serialization/write), isolated from async writer threads |
 | `DataLoaderStarvationDetector` | `DATALOADER_STARVATION` / `DATALOADER_WORKER_BOTTLENECK` | Main-process DataLoader GPU starvation and (when traced) worker-process `get_data_info` / I/O / `collate` drilldown |
-| `LaunchOverheadDetector` | `LAUNCH_OVERHEAD` | CPU host dispatch / kernel launch overhead starving the GPU |
+| `LaunchOverheadDetector` | `LAUNCH_OVERHEAD` | CPU host dispatch / kernel launch starvation and long (>=50ms) host CPU blocking stalls (with anti-CUDA-Graph guardrails) |
 | `GpuWaitDetector` | `GPU_QUEUE_WAIT` | Queued GPU stream waits (`StreamWaitEvent`) and non-sync runtime-dominated bubbles |
 | `StragglerCommDetector` | `STRAGGLER_COMM` | Exposed NCCL/RCCL communication, small-message latency-bound collectives, and multi-rank straggler skew |
 | `RooflineOpDetector` | `ROOFLINE_OP` | Critical-path-weighted dominant compute, memory-bound, or custom GPU operators |
@@ -63,7 +63,7 @@ PyTorch Profiler Trace (.json / .json.gz, single-rank or multi-rank)
 └────────────────────────┬─────────────────────────────────────────────┘
                          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Layer 4 · reporting/   markdown.py · i18n.py (EN/ZH reports & diff)  │
+│ Layer 4 · reporting/   markdown.py · i18n.py · advisor.py (EN/ZH & AI)│
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -120,6 +120,9 @@ with torch.profiler.profile(
 # Single-rank or multi-rank directory diagnosis (English or Chinese)
 tracesieve analyze path/to/trace_rank0.json.gz --lang zh -o report.md --json report.json
 
+# Append concise plain-language AI suggestions (or print only AI advice via --advise-only)
+tracesieve analyze path/to/trace_rank0.json.gz --lang zh --advise --llm-model deepseek-chat
+
 # Pin a specific rank, step, or custom critical-path annotation
 tracesieve analyze path/to/rank_dir/ --rank 0 --step 2 --lang en
 
@@ -134,6 +137,8 @@ tracesieve diff baseline.json.gz optimized.json.gz --lang zh -o diff_report.md
 - `--no-critical-path`: Disable step-scoped critical-path analysis.
 - `--lang {en,zh}`: Output language (`en` default, `zh` Chinese).
 - `-o, --output <path>` / `--json <path>`: Export Markdown and/or structured JSON report.
+- `--advise` / `--advise-only`: Append (or output only) 1–3 concise plain-language AI fix suggestions via any OpenAI-compatible endpoint.
+- `--llm-model` / `--llm-base-url` / `--llm-api-key`: Optional overrides for `TRACESIEVE_LLM_*` / `OPENAI_*` environment variables.
 
 ### 4. Use via Python API (Including Single-Pass AI Advice)
 

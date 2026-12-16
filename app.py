@@ -150,7 +150,15 @@ if mode == "Single / Multi-Rank Diagnosis":
                     st.session_state.get("diag_advice_key") == advice_key
                     and "diag_advice" in st.session_state
                 ):
-                    st.markdown(st.session_state["diag_advice"].to_markdown(lang=report_lang))
+                    adv_res = st.session_state["diag_advice"]
+                    st.markdown(adv_res.to_markdown(lang=report_lang))
+                    meta_parts = []
+                    if adv_res.model:
+                        meta_parts.append(f"model: `{adv_res.model}`")
+                    if adv_res.usage.get("total_tokens"):
+                        meta_parts.append(f"tokens: {adv_res.usage['total_tokens']}")
+                    if meta_parts:
+                        st.caption(" · ".join(meta_parts))
 else:
     col_a, col_b = st.columns(2)
     with col_a:
