@@ -276,23 +276,31 @@ def analyze_timeline(
     # Extend `win_end` to capture trailing host work (e.g. end-of-step Python GC or
     # CPU post-processing) running inside the final ProfilerStep after the last GPU op.
     last_gpu_end = all_gpu_intervals[-1][1]
+    trailing_step_start: Optional[float] = None
     trailing_step_end = win_end
     for sp in idx.host_spans:
         if sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep"):
             if (idx.main_pid is None or sp.pid == idx.main_pid) and sp.ts <= last_gpu_end < sp.end:
                 if sp.end > trailing_step_end:
+                    trailing_step_start = sp.ts
                     trailing_step_end = sp.end
     for op in idx.cpu_ops:
         if op.name.startswith("ProfilerStep"):
             if (idx.main_pid is None or op.pid == idx.main_pid) and op.ts <= last_gpu_end < op.end:
                 if op.end > trailing_step_end:
+                    trailing_step_start = op.ts
                     trailing_step_end = op.end
-    if trailing_step_end > win_end + 5.0:
+    if trailing_step_start is not None and trailing_step_end > win_end + 5.0:
         active_tail_end = win_end
         for sp in idx.host_spans:
             if sp.name.startswith("ProfilerStep"):
                 continue
             if idx.main_pid is not None and sp.pid != idx.main_pid:
+                continue
+            # Ignore outer frames wrapping the entire ProfilerStep (e.g. main()/train_loop())
+            if sp.ts < trailing_step_start - 1.0:
+                continue
+            if sp.ts <= trailing_step_start + 1.0 and sp.end >= trailing_step_end - 1.0:
                 continue
             if sp.ts < trailing_step_end and sp.end > win_end + 5.0:
                 cand = min(sp.end, trailing_step_end)
@@ -302,6 +310,10 @@ def analyze_timeline(
             if op.name.startswith("ProfilerStep"):
                 continue
             if idx.main_pid is not None and op.pid != idx.main_pid:
+                continue
+            if op.ts < trailing_step_start - 1.0:
+                continue
+            if op.ts <= trailing_step_start + 1.0 and op.end >= trailing_step_end - 1.0:
                 continue
             if op.ts < trailing_step_end and op.end > win_end + 5.0:
                 cand = min(op.end, trailing_step_end)

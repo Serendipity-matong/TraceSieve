@@ -671,3 +671,14 @@ def test_host_stall_attribution_sync_gate_and_coarse_launch_separation() -> None
     assert len(tl_gc.idle_gaps) == 1
     assert tl_gc.idle_gaps[0].dur_us >= 75_000.0
     assert "<built-in function collect>" in (tl_gc.idle_gaps[0].call_stack or "")
+
+    # 5. Outer main()/train_loop() wrapper frame spanning past ProfilerStep must NOT create a phantom trailing gap
+    outer_only_events = [
+        {"ph": "X", "cat": "python_function", "name": "train.py(1): main", "pid": 100, "tid": 1, "ts": 0.0, "dur": 200_000.0},
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 100, "tid": 1, "ts": 10_000.0, "dur": 100_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 100, "tid": 1, "ts": 10_100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 10_120.0, "dur": 20_000.0, "args": {"correlation": 1, "stream": 7}},
+    ]
+    tl_outer = analyze_timeline(outer_only_events)
+    assert abs(tl_outer.step_summary.total_time_us - 20_000.0) < 1.0
+    assert tl_outer.idle_gaps == []
