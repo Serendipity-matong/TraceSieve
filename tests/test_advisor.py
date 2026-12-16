@@ -204,10 +204,23 @@ def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeyp
     assert stalls_digest[0]["total_ms"] == 120.0
     assert stalls_digest[1]["site"] == "jit.py: compile"
 
-    # ROCm backend inference from hip/rccl/rocblas markers
+    # ROCm backend inference from hip/rccl/ck markers without false-positiving on block_/unpack_/chip
+    rep_cuda_tricky = _sample_report()
+    rep_cuda_tricky.ir.op_aggregates[0].kernel_breakdown = [
+        KernelMatchStat(kernel_name="fused_block_unpack_chip_kernel", count=5, total_us=5_000.0, exec_path="other")
+    ]
+    assert build_diagnosis_digest(rep_cuda_tricky)["window"]["backend"] == "cuda"
+
     rep_rocm = _sample_report()
     rep_rocm.ir.idle_gaps[0].sync_call_name = "hipStreamSynchronize"
     assert build_diagnosis_digest(rep_rocm)["window"]["backend"] == "rocm"
+
+    rep_ck = _sample_report()
+    rep_ck.ir.idle_gaps[0].sync_call_name = None
+    rep_ck.ir.op_aggregates[0].kernel_breakdown = [
+        KernelMatchStat(kernel_name="ck_tile_gemm_bf16", count=5, total_us=5_000.0, exec_path="tensor_core")
+    ]
+    assert build_diagnosis_digest(rep_ck)["window"]["backend"] == "rocm"
 
     # 3. <think> block with braces must not break JSON parsing; EN uses ASCII colon and English fallback title
     class FakeThinkingClient:

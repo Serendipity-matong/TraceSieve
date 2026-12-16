@@ -207,8 +207,15 @@ class OpenAICompatClient:
         return str(content or "").strip()
 
 
-_ROCM_MARKERS = ("rocm", "rocblas", "hipblas", "miopen", "rccl", "hip", "ck_", "gfx9")
-_CUDA_MARKERS = ("cuda", "cublas", "cudnn", "nccl", "cutlass", "ampere_", "hopper_", "sm80", "sm90")
+_ROCM_MARKER_RE = re.compile(
+    r"(?<![a-z0-9])(?:rocm|rocblas|hipblas|miopen|rccl|gfx9|ck::|ck_|ck(?![a-z0-9_])"
+    r"|hip(?:launch|stream|device|event|free|malloc|memcpy|memset|host|graph))",
+    re.IGNORECASE,
+)
+_CUDA_MARKER_RE = re.compile(
+    r"(?<![a-z0-9])(?:cuda|cublas|cudnn|nccl|cutlass|ampere_|hopper_|sm_?[789]0)",
+    re.IGNORECASE,
+)
 
 
 def _infer_gpu_backend(report: DiagnosisReport) -> str:
@@ -217,22 +224,22 @@ def _infer_gpu_backend(report: DiagnosisReport) -> str:
     samples: List[str] = []
     for fam in ir.compute_path_profile.families:
         if fam.backend:
-            samples.append(fam.backend.lower())
+            samples.append(fam.backend)
     if ir.straggler_info.worst_collective_name:
-        samples.append(ir.straggler_info.worst_collective_name.lower())
+        samples.append(ir.straggler_info.worst_collective_name)
     for g in ir.idle_gaps[:20]:
         if g.sync_call_name:
-            samples.append(g.sync_call_name.lower())
+            samples.append(g.sync_call_name)
         if g.top_runtime:
-            samples.append(g.top_runtime.lower())
+            samples.append(g.top_runtime)
     for op in ir.op_aggregates[:12]:
         for k in op.kernel_breakdown[:3]:
-            samples.append(k.kernel_name.lower())
+            samples.append(k.kernel_name)
 
     blob = " ".join(samples)
-    if any(m in blob for m in _ROCM_MARKERS):
+    if _ROCM_MARKER_RE.search(blob):
         return "rocm"
-    if any(m in blob for m in _CUDA_MARKERS):
+    if _CUDA_MARKER_RE.search(blob):
         return "cuda"
     return "unknown"
 
