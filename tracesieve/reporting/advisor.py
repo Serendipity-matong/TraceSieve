@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -130,16 +130,15 @@ class OpenAICompatClient:
 
     def __init__(self, config: Optional[LLMConfig] = None) -> None:
         self.config = config or LLMConfig()
-        self.last_model: Optional[str] = None
-        self.last_usage: Dict[str, int] = {}
 
     def _endpoint_url(self) -> str:
         base = self.config.resolved_base_url()
         return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
-    def complete(self, messages: List[Dict[str, str]]) -> str:
-        self.last_model = None
-        self.last_usage = {}
+    def complete_with_meta(
+        self, messages: List[Dict[str, str]]
+    ) -> Tuple[str, Optional[str], Dict[str, int]]:
+        """Execute one chat completion request and return `(content, model, usage)` without shared state."""
         req_model = self.config.resolved_model()
         payload = {
             "model": req_model,
@@ -194,17 +193,22 @@ class OpenAICompatClient:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMClientError(f"LLM response missing `choices`: {raw_body[:300]}")
-        self.last_model = str(data.get("model") or req_model)
+        resp_model = str(data.get("model") or req_model)
+        usage: Dict[str, int] = {}
         raw_usage = data.get("usage")
         if isinstance(raw_usage, dict):
-            self.last_usage = {
+            usage = {
                 k: int(raw_usage[k])
                 for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                 if isinstance(raw_usage.get(k), (int, float)) and not isinstance(raw_usage.get(k), bool)
             }
         msg = choices[0].get("message") if isinstance(choices[0], dict) else {}
         content = msg.get("content") if isinstance(msg, dict) else ""
-        return str(content or "").strip()
+        return str(content or "").strip(), resp_model, usage
+
+    def complete(self, messages: List[Dict[str, str]]) -> str:
+        content, _, _ = self.complete_with_meta(messages)
+        return content
 
 
 _ROCM_MARKER_RE = re.compile(
@@ -485,12 +489,15 @@ def generate_advice(
     active_client: TextCompletionClient = client or OpenAICompatClient(
         LLMConfig(api_key=api_key, base_url=base_url, model=model, timeout_s=timeout_s)
     )
-    raw = active_client.complete(messages)
+    resp_model: Optional[str] = None
+    usage: Dict[str, int] = {}
+    if isinstance(active_client, OpenAICompatClient):
+        raw, resp_model, usage = active_client.complete_with_meta(messages)
+    else:
+        raw = active_client.complete(messages)
     result = _parse_advice(raw, max_suggestions=cap, lang=norm_lang)
-    last_model = getattr(active_client, "last_model", None)
-    last_usage = getattr(active_client, "last_usage", None)
-    if isinstance(last_model, str) and last_model:
-        result.model = last_model
-    if isinstance(last_usage, dict) and last_usage:
-        result.usage = dict(last_usage)
+    if resp_model:
+        result.model = resp_model
+    if usage:
+        result.usage = usage
     return result

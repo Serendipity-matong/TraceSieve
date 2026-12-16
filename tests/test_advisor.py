@@ -372,3 +372,6 @@ def test_advisor_retry_on_transient_http_and_usage_metadata(monkeypatch: pytest.
     with pytest.raises(LLMClientError, match="HTTP 401"):
         client.complete([{"role": "user", "content": "hi"}])
     assert auth_attempts["count"] == 1
+    # Stateless client must not store mutable last_model/last_usage attributes
+    assert not hasattr(client, "last_model")
+    assert not hasattr(client, "last_usage")
