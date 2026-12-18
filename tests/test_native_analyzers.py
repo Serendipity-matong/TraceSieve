@@ -730,3 +730,26 @@ def test_distributed_handles_malformed_floats_and_spaced_profiler_steps() -> Non
     assert res.straggler_info.analyzed is True
     # 2 steps each with 8ms skew -> per-step skew must normalize to 8ms (not 16ms)
     assert abs(res.straggler_info.max_comm_skew_us - 8_000.0) < 1.0
+
+
+def test_critical_path_tracks_prequeued_cross_stream_launches_beyond_10ms() -> None:
+    """A kernel queued >10ms before win_start must retain its launch correlation without pulling in prior-step kernels."""
+    events = [
+        # Prior step kernel that finished well before step 2 -> must NOT appear on step 2 CP
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 1_000.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "prior_step_k", "pid": 0, "tid": 7, "ts": 1_050.0, "dur": 2_000.0, "args": {"correlation": 1, "stream": 7}},
+        # Target step 2 spans [50_000, 70_000]
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#2", "pid": 1, "tid": 1, "ts": 50_000.0, "dur": 20_000.0},
+        # Both stream-8 AllReduce (corr=10) and dependent stream-7 GEMM (corr=11) were pre-queued 25ms before win_start!
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 25_000.0, "dur": 10.0, "args": {"correlation": 10}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 25_020.0, "dur": 10.0, "args": {"correlation": 11}},
+        # Stream-8 AllReduce executes [50_000, 60_000], then stream-7 GEMM runs [60_000, 70_000]
+        {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "pid": 0, "tid": 8, "ts": 50_000.0, "dur": 10_000.0, "args": {"correlation": 10, "stream": 8}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 60_000.0, "dur": 10_000.0, "args": {"correlation": 11, "stream": 7}},
+    ]
+    res = analyze_critical_path(events, rank=0)
+    assert res.critical_path.succeeded is True
+    assert 1 not in res.cp_correlations
+    assert 10 in res.cp_correlations and 11 in res.cp_correlations
+    assert res.critical_path.bound_breakdown_pct.get("gpu_communication", 0.0) >= 45.0
+    assert res.critical_path.bound_breakdown_pct.get("gpu_compute", 0.0) >= 45.0

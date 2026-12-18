@@ -161,6 +161,7 @@ def analyze_critical_path(
 
     rt_by_corr: Dict[int, Tuple[float, float, str, str]] = {}
     rt_by_corr_prio: Dict[int, int] = {}
+    win_launched_corrs: Set[int] = set()
     launch_spans_raw: List[Tuple[float, float]] = []
     sync_calls: List[Tuple[float, float, str, str]] = []
     dl_spans_raw: List[Tuple[float, float]] = []
@@ -170,7 +171,7 @@ def analyze_critical_path(
             continue
         if win_pid and rt.pid != win_pid:
             continue
-        if rt.end < win_start - 10_000.0 or rt.ts > win_end:
+        if rt.ts > win_end:
             continue
         in_win = rt.end >= win_start and rt.ts <= win_end
         if rt.corr > 0:
@@ -180,6 +181,8 @@ def analyze_critical_path(
             if prio >= rt_by_corr_prio.get(rt.corr, -1):
                 rt_by_corr[rt.corr] = (rt.ts, rt.end, rt.name, rt.tid)
                 rt_by_corr_prio[rt.corr] = prio
+            if in_win:
+                win_launched_corrs.add(rt.corr)
         if not in_win or rt.dur <= 0:
             continue
         if _is_launch_runtime_name(rt.name):
@@ -204,8 +207,8 @@ def analyze_critical_path(
     for g in idx.gpu_events:
         if g.dur <= 0:
             continue
-        corr = g.corr if g.corr > 0 else g.ext_id
-        launched_in_win = corr > 0 and corr in rt_by_corr
+        corr = g.corr if g.corr > 0 else 0
+        launched_in_win = corr > 0 and corr in win_launched_corrs
         overlaps_win = g.end > win_start and g.ts < win_end
         if launched_in_win or overlaps_win:
             if g.is_comm:
@@ -320,18 +323,8 @@ def analyze_critical_path(
             if prev_same_gpu is not None and prev_gpu_end >= launch_end and prev_same_gpu.idx not in visited_gpu:
                 gap = max(0.0, cur_gpu.ts - prev_gpu_end)
                 if gap > 0:
-                    if rt is not None and launch_ts > prev_gpu_end:
-                        dl_cp_us += _classify_cpu_span(
-                            max(win_start, prev_gpu_end),
-                            min(cur_gpu.ts, launch_end),
-                            dl_spans,
-                            launch_spans,
-                            breakdown,
-                            cp_intervals,
-                        )
-                    else:
-                        breakdown["gpu_kernel_launch"] += gap
-                        cp_intervals.append((prev_gpu_end, cur_gpu.ts))
+                    breakdown["gpu_kernel_launch"] += gap
+                    cp_intervals.append((prev_gpu_end, cur_gpu.ts))
                 cur_gpu = prev_same_gpu
                 continue
 
