@@ -104,10 +104,11 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
     """Build native `(op_name, call_site)` GPU kernel aggregates from a `TraceIndex` or raw events."""
     idx = ensure_trace_index(source)
 
-    gpu_by_corr: Dict[int, List[Tuple[float, float, int, str]]] = defaultdict(list)
-    gpu_by_ext: Dict[int, List[Tuple[float, float, int, str]]] = defaultdict(list)
-    for g in idx.gpu_events:
-        rec = (g.ts, g.dur, g.corr if g.corr > 0 else g.ext_id, g.name)
+    gpu_by_corr: Dict[int, List[Tuple[int, float, float, int, str]]] = defaultdict(list)
+    gpu_by_ext: Dict[int, List[Tuple[int, float, float, int, str]]] = defaultdict(list)
+    for g_idx, g in enumerate(idx.gpu_events):
+        # Keep `corr` strictly in the runtime correlation namespace (never alias `ext_id` into `corr`)
+        rec = (g_idx, g.ts, g.dur, g.corr if g.corr > 0 else 0, g.name)
         if g.corr > 0:
             gpu_by_corr[g.corr].append(rec)
         if g.ext_id > 0:
@@ -160,8 +161,9 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
     for op_idx, (pid, tid, ts, end, dur, _name, _sh, _ext) in enumerate(cpu_ops):
         ops_by_thread[(pid, tid)].append((ts, end, dur, op_idx))
 
-    op_matched_gpu: Dict[int, List[Tuple[float, float, int, str]]] = defaultdict(list)
+    op_matched_gpu: Dict[int, List[Tuple[int, float, float, int, str]]] = defaultdict(list)
     assigned_corrs: set[int] = set()
+    assigned_gpu_idxs: set[int] = set()
     # Runtime launches with no enclosing cpu_op (e.g., GPU-only traces or raw driver launches)
     orphan_launches: List[Tuple[Any, Any, float, float, float, str, int]] = []
 
@@ -177,6 +179,7 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
                     continue
                 orphan_launches.append((tkey[0], tkey[1], rts, rend, rdur, rname, corr))
                 assigned_corrs.add(corr)
+                assigned_gpu_idxs.update(r[0] for r in gpu_by_corr[corr])
             continue
 
         t_ops.sort(key=lambda x: (x[0], -x[2]))
@@ -201,9 +204,11 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
                 innermost = min(candidates, key=lambda x: x[2])
                 op_matched_gpu[innermost[3]].extend(gpu_by_corr[corr])
                 assigned_corrs.add(corr)
+                assigned_gpu_idxs.update(r[0] for r in gpu_by_corr[corr])
             else:
                 orphan_launches.append((tkey[0], tkey[1], rts, rend, rdur, rname, corr))
                 assigned_corrs.add(corr)
+                assigned_gpu_idxs.update(r[0] for r in gpu_by_corr[corr])
 
     # 2. Fallback External-id link for traces without cuda_runtime launch events
     if gpu_by_ext:
@@ -212,8 +217,8 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
             if ext_id > 0:
                 ops_by_ext[ext_id].append(op_idx)
         for ext_id, gpu_recs in gpu_by_ext.items():
-            # Skip GPU kernels already linked via runtime correlation
-            unlinked = [g for g in gpu_recs if g[2] not in assigned_corrs]
+            # Deduplicate by GpuEvent index (never mix External id with runtime correlation IDs)
+            unlinked = [g for g in gpu_recs if g[0] not in assigned_gpu_idxs]
             if not unlinked:
                 continue
             cand_ops = ops_by_ext.get(ext_id)
@@ -222,6 +227,7 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
             # Assign to innermost (shortest-duration) cpu_op sharing this External id
             best_op_idx = min(cand_ops, key=lambda i: cpu_ops[i][4])
             op_matched_gpu[best_op_idx].extend(unlinked)
+            assigned_gpu_idxs.update(g[0] for g in unlinked)
 
     # 3. Resolve Python/nn.Module call sites only for ops & orphan launches that actually ran GPU kernels
     targets: List[Tuple[Any, Any, float, float, int]] = []
@@ -243,7 +249,7 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
         call_site: str,
         cpu_dur: float,
         shape_str: str,
-        gpu_recs: List[Tuple[float, float, int, str]],
+        gpu_recs: List[Tuple[int, float, float, int, str]],
     ) -> None:
         key = (op_name, call_site)
         g = grouped.get(key)
@@ -267,7 +273,7 @@ def build_op_tree(source: TraceSource) -> OpTreeResult:
         if shape_str:
             g["shapes"].add(shape_str)
         g["total_cpu_us"] += cpu_dur
-        for gts, gdur, corr, gname in gpu_recs:
+        for _g_idx, gts, gdur, corr, gname in gpu_recs:
             g["total_gpu_us"] += gdur
             g["total_kernel_launches"] += 1
             g["gpu_events"].append((gts, gdur, corr))

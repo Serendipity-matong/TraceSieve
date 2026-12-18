@@ -682,3 +682,23 @@ def test_host_stall_attribution_sync_gate_and_coarse_launch_separation() -> None
     tl_outer = analyze_timeline(outer_only_events)
     assert abs(tl_outer.step_summary.total_time_us - 20_000.0) < 1.0
     assert tl_outer.idle_gaps == []
+
+
+def test_op_tree_isolates_external_id_from_runtime_correlation_namespace() -> None:
+    """Fallback External-id linking must not drop a kernel whose ext_id numerically matches another kernel's correlation."""
+    events = [
+        # Op 1 linked via runtime correlation=42
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 1, "ts": 100.0, "dur": 50.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 110.0, "dur": 10.0, "args": {"correlation": 42}},
+        {"ph": "X", "cat": "kernel", "name": "gemm_k", "pid": 0, "tid": 7, "ts": 130.0, "dur": 200.0, "args": {"correlation": 42, "stream": 7}},
+        # Op 2 linked ONLY via External id=42 (no runtime correlation!), colliding numerically with corr=42
+        {"ph": "X", "cat": "cpu_op", "name": "aten::relu", "pid": 1, "tid": 1, "ts": 500.0, "dur": 30.0, "args": {"External id": 42}},
+        {"ph": "X", "cat": "kernel", "name": "relu_k", "pid": 0, "tid": 7, "ts": 540.0, "dur": 80.0, "args": {"External id": 42, "stream": 7}},
+    ]
+    res = build_op_tree(events)
+    by_op = {o.op_name: o for o in res.op_aggregates}
+    assert "aten::mm" in by_op and by_op["aten::mm"].total_gpu_us == 200.0
+    assert "aten::relu" in by_op and by_op["aten::relu"].total_gpu_us == 80.0
+    # Op 2's gpu_event corr slot must be 0 (not ext_id=42) so CP alignment never confuses it with corr=42
+    relu_evs = res.op_gpu_events[("aten::relu", "<top-level>")]
+    assert relu_evs[0][2] == 0
