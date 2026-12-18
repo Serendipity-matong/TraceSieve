@@ -349,3 +349,38 @@ def test_dataloader_partial_cp_window_guard() -> None:
     findings = DataLoaderStarvationDetector().detect(ir)
     assert len(findings) == 1
     assert findings[0].estimated_step_gain_ms >= 400.0
+
+    # Inner-frame attributed gaps inside `main_wait_spans` (e.g. scipy.zoom without "dataloader" in call_stack)
+    # must still count toward `dl_idle_us` and `dl_cp_idle_us`.
+    from tracesieve.schema import DataLoaderProfile, IdleGapRecord
+
+    ir_inner = UnifiedTraceIR(
+        source_paths=["owlv2.json"],
+        step_summary=StepSummary(total_time_us=200_000.0, true_idle_us=120_000.0),
+        critical_path=CriticalPathInfo(succeeded=True),
+        dataloader_profile=DataLoaderProfile(
+            main_wait_count=1,
+            main_wait_us=120_000.0,
+            main_gpu_idle_us=None,
+            main_wait_spans=[(10_000.0, 130_000.0)],
+        ),
+        dataloader_wait_us=120_000.0,
+        dataloader_call_count=1,
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=0,
+                start_us=11_000.0,
+                end_us=129_000.0,
+                dur_us=118_000.0,
+                label="CPU_OP_DOMINATED",
+                drain_type="starved",
+                covering_cpu_op="scipy/ndimage/_interpolation.py(739): zoom",
+                call_stack="image_processing_owlv2.py(301): resize -> scipy/ndimage/_interpolation.py(739): zoom",
+                on_critical_path=True,
+            )
+        ],
+    )
+    inner_findings = DataLoaderStarvationDetector().detect(ir_inner)
+    assert len(inner_findings) == 1
+    assert inner_findings[0].critical_path_backed is True
+    assert inner_findings[0].evidence["gpu_starved_ms"] == 118.0
