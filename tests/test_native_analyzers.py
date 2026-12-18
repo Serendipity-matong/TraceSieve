@@ -753,3 +753,21 @@ def test_critical_path_tracks_prequeued_cross_stream_launches_beyond_10ms() -> N
     assert 10 in res.cp_correlations and 11 in res.cp_correlations
     assert res.critical_path.bound_breakdown_pct.get("gpu_communication", 0.0) >= 45.0
     assert res.critical_path.bound_breakdown_pct.get("gpu_compute", 0.0) >= 45.0
+
+
+def test_engine_warns_when_requested_step_not_found(tmp_path) -> None:
+    """Requesting a nonexistent `--step` must record a fallback warning matching `--rank` behavior."""
+    import json
+    from tracesieve import analyze_trace
+
+    events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 0.0, "dur": 10_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_gemm", "pid": 0, "tid": 7, "ts": 120.0, "dur": 5_000.0, "args": {"correlation": 1, "stream": 7}},
+    ]
+    p = tmp_path / "step_fallback.json"
+    p.write_text(json.dumps({"traceEvents": events}), encoding="utf-8")
+
+    rep = analyze_trace(p, step=99, enable_critical_path=True)
+    assert rep.ir.step_summary.step_id == 1
+    assert any("Requested step 99 not found" in w for w in rep.ir.warnings)

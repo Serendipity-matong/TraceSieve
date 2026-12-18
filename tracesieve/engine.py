@@ -73,6 +73,15 @@ def analyze_trace(
 
     focus_caps = focus_index.capabilities
     chosen_step, chosen_step_idx = pick_steady_state_step(focus_caps.profiler_steps, step)
+    if step is not None and step not in focus_caps.profiler_steps:
+        if focus_caps.profiler_steps:
+            early_warnings.append(
+                f"Requested step {step} not found in {focus_caps.profiler_steps}; fell back to step {chosen_step}."
+            )
+        else:
+            early_warnings.append(
+                f"Requested step {step} not found because trace contains no ProfilerStep annotations."
+            )
 
     # 2. Native single-rank analyzers (all consuming the single-pass TraceIndex)
     dl_profile, dl_intervals = extract_dataloader_profile(focus_index)
