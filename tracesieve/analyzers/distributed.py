@@ -6,6 +6,8 @@ identification, comm-comp overlap, and collective skew analysis in pure Python.
 
 from __future__ import annotations
 
+import math
+import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -17,6 +19,18 @@ from ..core.kineto import GPU_CATS as _GPU_CATS, is_comm_kernel_name
 from ..core.loader import load_raw_trace
 from ..core.trace_index import TraceIndex, TraceSource, ensure_trace_index
 from ..schema import KernelMatchStat, StragglerInfo
+
+_STEP_RE = re.compile(r"ProfilerStep\s*#\s*(\d+)")
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 @dataclass
@@ -56,15 +70,19 @@ def _summarize_rank_gpu(
                 continue
             cat = str(ev.get("cat") or "").lower()
             name = str(ev.get("name") or "")
-            if cat in ("user_annotation", "cpu_op") and name.startswith("ProfilerStep#"):
-                steps_seen.add(name)
+            if cat in ("user_annotation", "cpu_op") and name.startswith("ProfilerStep"):
+                m = _STEP_RE.match(name)
+                if m:
+                    steps_seen.add(int(m.group(1)))
                 continue
             if cat not in _GPU_CATS:
                 continue
-            dur = float(ev.get("dur", 0.0) or 0.0)
-            if dur <= 0:
+            dur = _safe_float(ev.get("dur"))
+            if dur is None or dur <= 0.0:
                 continue
-            ts = float(ev.get("ts", 0.0) or 0.0)
+            ts = _safe_float(ev.get("ts"))
+            if ts is None:
+                continue
             end = ts + dur
             if cat == "kernel" and is_comm_kernel_name(name):
                 comm_iv.append((ts, end))

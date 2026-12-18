@@ -702,3 +702,31 @@ def test_op_tree_isolates_external_id_from_runtime_correlation_namespace() -> No
     # Op 2's gpu_event corr slot must be 0 (not ext_id=42) so CP alignment never confuses it with corr=42
     relu_evs = res.op_gpu_events[("aten::relu", "<top-level>")]
     assert relu_evs[0][2] == 0
+
+
+def test_distributed_handles_malformed_floats_and_spaced_profiler_steps() -> None:
+    """Raw non-primary rank dicts with NaN/bad ts/dur or spaced `ProfilerStep #N` must not crash or miscount steps."""
+    preloaded = {
+        0: [
+            {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep #1", "ts": 0.0, "dur": 20_000.0},
+            {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep #2", "ts": 20_000.0, "dur": 20_000.0},
+            {"ph": "X", "cat": "kernel", "name": "gemm", "ts": 0.0, "dur": 10_000.0},
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "ts": 10_000.0, "dur": 10_000.0},
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "ts": 30_000.0, "dur": 10_000.0},
+        ],
+        1: [
+            {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep #1", "ts": 0.0, "dur": 20_000.0},
+            {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep #2", "ts": 20_000.0, "dur": 20_000.0},
+            # Malformed events that previously crashed raw float() parsing
+            {"ph": "X", "cat": "kernel", "name": "bad_str", "ts": "oops", "dur": 100.0},
+            {"ph": "X", "cat": "kernel", "name": "bad_nan", "ts": 100.0, "dur": float("nan")},
+            {"ph": "X", "cat": "kernel", "name": "bad_bool", "ts": True, "dur": 100.0},
+            {"ph": "X", "cat": "kernel", "name": "gemm", "ts": 0.0, "dur": 18_000.0},
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "ts": 18_000.0, "dur": 2_000.0},
+            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce", "ts": 38_000.0, "dur": 2_000.0},
+        ],
+    }
+    res = analyze_distributed({0: "r0.json", 1: "r1.json"}, preloaded_events=preloaded)
+    assert res.straggler_info.analyzed is True
+    # 2 steps each with 8ms skew -> per-step skew must normalize to 8ms (not 16ms)
+    assert abs(res.straggler_info.max_comm_skew_us - 8_000.0) < 1.0
