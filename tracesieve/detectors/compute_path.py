@@ -85,6 +85,11 @@ def _backend_precision_hint(fam: ComputeFamilyProfile) -> str:
             "For PyTorch/cuDNN convolutions, check `torch.backends.cudnn.allow_tf32 = True`, "
             "`torch.amp.autocast` (BF16/FP16), and channel alignment (multiples of 8/16) for Tensor Core eligibility."
         )
+    if fam.backend in ("miopen", "rocblas", "ck"):
+        return (
+            f"For ROCm/{fam.backend} compute ops, switch inputs/weights to BF16/FP16 (`torch.amp.autocast`) "
+            "and verify matrix/channel alignment so Matrix Core (MFMA) kernels are dispatched instead of scalar FP32."
+        )
     if fam.backend == "sdpa":
         return (
             "For Attention/SDPA ops, verify why FlashAttention or Memory-Efficient Attention was bypassed "

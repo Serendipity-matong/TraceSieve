@@ -7,7 +7,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.intervals import keep_outermost_intervals
-from ..core.kineto import classify_compute_kernel_path
+from ..core.kineto import classify_compute_kernel_path, is_launch_runtime_name
 from ..core.trace_index import TraceSource, ensure_trace_index
 from ..schema import (
     ComputeDirectionProfile,
@@ -76,10 +76,16 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
         not is_non_conv_cudnn
         and any(
             t in klow
-            for t in ("scudnn", "cudnn_conv", "convolve_", "winograd", "dgrad", "wgrad", "fprop", "implicit_gemm")
+            for t in ("scudnn", "cudnn_conv", "miopen", "convolve_", "winograd", "dgrad", "wgrad", "fprop", "implicit_gemm")
         )
     ):
-        return ("conv", "cudnn")
+        if "miopen" in olow or "miopen" in klow:
+            conv_backend = "miopen"
+        elif "ck::" in klow or re.search(r"(?<![a-z0-9])ck_", klow):
+            conv_backend = "ck"
+        else:
+            conv_backend = "cudnn"
+        return ("conv", conv_backend)
     if any(
         t in olow
         for t in (
@@ -92,8 +98,15 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
             "addmmbackward",
             "bmmbackward",
         )
-    ) or any(t in klow for t in ("sgemm", "hgemm", "gemm", "cublas")):
-        backend = "cutlass" if "cutlass" in klow else "cublas"
+    ) or any(t in klow for t in ("sgemm", "hgemm", "gemm", "cublas", "rocblas", "hipblas", "cijk_")):
+        if any(t in klow for t in ("rocblas", "hipblas", "cijk_", "tensile")):
+            backend = "rocblas"
+        elif "ck::" in klow or re.search(r"(?<![a-z0-9])ck_", klow):
+            backend = "ck"
+        elif "cutlass" in klow:
+            backend = "cutlass"
+        else:
+            backend = "cublas"
         return ("gemm", backend)
 
     kpath = classify_compute_kernel_path(kname)
@@ -137,15 +150,24 @@ def extract_compute_path_profile(
     ext_id_context: Dict[int, Tuple[str, str, bool]] = {}  # ext_id -> (op_name, direction, is_compute_family)
     compute_cpu_ops: Dict[Tuple[str, str], List[Tuple[float, float]]] = defaultdict(list)
 
+    # Deduplicate runtime launches per correlation ID (prefer non-driver launch calls)
+    # and allow dur == 0 launches (matching trace_index.py / op_tree.py).
+    best_rt_by_corr: Dict[int, Tuple[int, str, str, float]] = {}
     for rt in idx.runtime_events:
-        if rt.dur <= 0 or rt.corr <= 0:
+        if rt.dur < 0 or rt.corr <= 0:
             continue
         if resolved_main is not None and rt.pid and rt.pid != resolved_main:
             continue
         # Skip CUDA/HIP graph replay launches so replayed kernels fall back to kernel-name classification
         if "graphlaunch" in rt.name.lower():
             continue
-        launches_by_tid[(rt.pid, rt.tid)].append((rt.ts, rt.corr))
+        prio = (2 if rt.cat != "cuda_driver" else 0) + (1 if is_launch_runtime_name(rt.name) else 0)
+        prev = best_rt_by_corr.get(rt.corr)
+        if prev is None or prio > prev[0]:
+            best_rt_by_corr[rt.corr] = (prio, rt.pid, rt.tid, rt.ts)
+
+    for corr, (_prio, pid, tid, rts) in best_rt_by_corr.items():
+        launches_by_tid[(pid, tid)].append((rts, corr))
 
     for op in idx.cpu_ops:
         if op.dur <= 0:

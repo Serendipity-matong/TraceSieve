@@ -420,3 +420,23 @@ def test_single_rank_exposed_comm_reports_collective_kernel_breakdown(tmp_path: 
     assert abs(cf.evidence["top_comm_kernels"][0]["avg_us"] - 45.0) < 0.2
     assert "AllReduce_Sum_bf16_RING_LL" in cf.summary
     assert "latency-bound" in cf.root_cause.lower()
+
+
+def test_compute_path_labels_rocm_backends_and_handles_zero_dur_launch() -> None:
+    """ROCm miopen/rocblas ops must not be mislabeled as cudnn/cublas, and dur==0 launches must still link."""
+    from tracesieve.analyzers.compute_path import extract_compute_path_profile
+
+    events = [
+        {"ph": "X", "cat": "cpu_op", "name": "aten::miopen_convolution", "pid": 1, "tid": 1, "ts": 100.0, "dur": 50.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 110.0, "dur": 0.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "miopenConv_sgemm_fp32", "pid": 0, "tid": 7, "ts": 120.0, "dur": 10_000.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 1, "ts": 200.0, "dur": 50.0},
+        {"ph": "X", "cat": "hip_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 210.0, "dur": 0.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "kernel", "name": "Cijk_Ailk_Bljk_SB_MT64x64_sgemm", "pid": 0, "tid": 7, "ts": 10_200.0, "dur": 8_000.0, "args": {"correlation": 2, "stream": 7}},
+    ]
+    prof = extract_compute_path_profile(events)
+    by_fam = {f.family: f for f in prof.families}
+    assert by_fam["conv"].backend == "miopen"
+    assert by_fam["conv"].forward is not None and by_fam["conv"].forward.scalar_simt_kernel_count == 1
+    assert by_fam["gemm"].backend == "rocblas"
+    assert by_fam["gemm"].forward is not None and by_fam["gemm"].forward.scalar_simt_kernel_count == 1
