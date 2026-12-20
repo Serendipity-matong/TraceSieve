@@ -384,3 +384,17 @@ def test_dataloader_partial_cp_window_guard() -> None:
     assert len(inner_findings) == 1
     assert inner_findings[0].critical_path_backed is True
     assert inner_findings[0].evidence["gpu_starved_ms"] == 118.0
+
+
+def test_single_process_trace_without_main_pid_does_not_report_fake_worker() -> None:
+    """When main_pid is unknown (CPU-only trace), main-thread default_collate/get_data_info must not create fake workers."""
+    from tracesieve.analyzers.dataloader import extract_dataloader_profile
+
+    events = [
+        {"ph": "X", "cat": "python_function", "name": "dataset/get_data_info", "pid": 500, "tid": 1, "ts": 100.0, "dur": 5_000.0},
+        {"ph": "X", "cat": "python_function", "name": "default_collate", "pid": 500, "tid": 1, "ts": 5_200.0, "dur": 1_000.0},
+    ]
+    prof, _ = extract_dataloader_profile(events)
+    assert prof.worker_pids == []
+    assert prof.worker_batch_count == 0
+    assert prof.collate_total_us == 0.0

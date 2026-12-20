@@ -279,7 +279,7 @@ def extract_dataloader_profile(
 
         if _is_get_data_info_name(name):
             if is_worker_pid:
-                if pid:
+                if resolved_main is not None and pid:
                     worker_pids_set.add(pid)
                 worker_get_data_info[pid].append((ts, end, tid))
                 per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
@@ -287,7 +287,7 @@ def extract_dataloader_profile(
 
         if _is_collate_name(name):
             if is_worker_pid:
-                if pid:
+                if resolved_main is not None and pid:
                     worker_pids_set.add(pid)
                 worker_collate[pid].append((ts, end))
                 per_pid_inner_events[pid].append((tid, ts, end, normalize_frame_name(name)))
@@ -397,7 +397,8 @@ def extract_dataloader_profile(
     profile.worker_pids = sorted(worker_pids_set)
     profile.collate_total_us = sum(
         sum(x[1] - x[0] for x in merge_intervals(spans))
-        for spans in worker_collate.values()
+        for pid, spans in worker_collate.items()
+        if pid in worker_pids_set
     )
 
     if worker_records:
