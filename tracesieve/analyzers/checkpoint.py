@@ -22,7 +22,7 @@ _ACTIVATION_CKPT_EXCLUSIONS = (
     "recompute",
 )
 _TORCH_SERIALIZE_SAVE_RE = re.compile(r"serialization\.py.*:\s*(?:_legacy_|_)?save\b", re.IGNORECASE)
-_PROFILER_STEP_RE = re.compile(r"^ProfilerStep#(\d+)$")
+_PROFILER_STEP_RE = re.compile(r"^ProfilerStep\s*#\s*(\d+)$")
 _CKPT_SAVE_KEYWORDS = (
     "save_checkpoint",
     "_save_checkpoint",
@@ -71,12 +71,12 @@ def extract_checkpoint_profile(
     step_tid_votes: Dict[str, int] = defaultdict(int)
     rt_tid_votes: Dict[str, int] = defaultdict(int)
     for sp in idx.host_spans:
-        if sp.dur > 0 and sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep#"):
+        if sp.dur > 0 and sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep") and _PROFILER_STEP_RE.match(sp.name):
             if resolved_main is None or not sp.pid or sp.pid == resolved_main:
                 if sp.tid:
                     step_tid_votes[sp.tid] += 1
     for op in idx.cpu_ops:
-        if op.dur > 0 and op.name.startswith("ProfilerStep#"):
+        if op.dur > 0 and op.name.startswith("ProfilerStep") and _PROFILER_STEP_RE.match(op.name):
             if resolved_main is None or not op.pid or op.pid == resolved_main:
                 if op.tid:
                     step_tid_votes[op.tid] += 1
@@ -108,7 +108,7 @@ def extract_checkpoint_profile(
             continue
         if resolved_main is not None and sp.pid and sp.pid != resolved_main:
             continue
-        if sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep#"):
+        if sp.cat == "user_annotation" and sp.name.startswith("ProfilerStep"):
             m = _PROFILER_STEP_RE.match(sp.name)
             if m:
                 step_spans.append((int(m.group(1)), sp.ts, sp.end))
@@ -124,7 +124,7 @@ def extract_checkpoint_profile(
             continue
         if resolved_main is not None and op.pid and op.pid != resolved_main:
             continue
-        if op.name.startswith("ProfilerStep#"):
+        if op.name.startswith("ProfilerStep"):
             m = _PROFILER_STEP_RE.match(op.name)
             if m:
                 step_spans.append((int(m.group(1)), op.ts, op.end))
