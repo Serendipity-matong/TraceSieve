@@ -26,6 +26,11 @@ def _fmt_us(us: float) -> str:
     return f"{us / 1000.0:.2f}ms"
 
 
+def _md_cell(text: str) -> str:
+    """Escape pipe characters and newlines so dynamic names/annotations never break Markdown tables."""
+    return str(text).replace("|", r"\|").replace("\r\n", " ").replace("\n", " ")
+
+
 def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
     """Render a stakeholder-ready Markdown diagnosis report in English (`en`) or Chinese (`zh`)."""
     code = normalize_lang(lang)
@@ -85,7 +90,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
         else:
             lines.extend(["### Critical Path Boundedness", "", "| Critical Path Component | Share (%) |", "| :--- | ---: |"])
         for k, v in sorted(cp.bound_breakdown_pct.items(), key=lambda x: -x[1]):
-            lines.append(f"| `{k}` | `{v:.2f}%` |")
+            lines.append(f"| `{_md_cell(k)}` | `{v:.2f}%` |")
         lines.append("")
 
     if ir.straggler_info.analyzed and ir.straggler_info.potential_straggler_ranks:
@@ -133,7 +138,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
                 dir_lbl = DIRECTION_LABELS_ZH[label] if is_zh else label
                 k_unit = "个 kernel" if is_zh else "kernels"
                 lines.append(
-                    f"| `{fam.family}` ({fam.backend}) | `{dir_lbl}` "
+                    f"| `{_md_cell(fam.family)}` ({_md_cell(fam.backend)}) | `{dir_lbl}` "
                     f"| `{_fmt_us(dp.op_total_gpu_us)}` (`{dp.all_linked_kernel_count}` {k_unit}) "
                     f"| `{dp.scalar_simt_kernel_count}` | `{_fmt_us(dp.scalar_simt_total_us)}` "
                     f"| `{dp.scalar_simt_share_of_op_gpu_pct:.1f}%` | `{_fmt_us(dp.tensor_core_total_us)}` |"
@@ -300,7 +305,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
             title, _, _, _, _ = localize_finding(f, code)
             cat_cell = f"`{f.category}` ({CATEGORY_LABELS_ZH[f.category]})" if (is_zh and f.category in CATEGORY_LABELS_ZH) else f"`{f.category}`"
             lines.append(
-                f"| {_BADGE[f.severity]} | {cat_cell} | `~{f.estimated_step_gain_ms:.2f} ms` | {cp_flag} | {title} |"
+                f"| {_BADGE[f.severity]} | {cat_cell} | `~{f.estimated_step_gain_ms:.2f} ms` | {cp_flag} | {_md_cell(title)} |"
             )
         lines.append("")
 
@@ -366,7 +371,7 @@ def render_comparison_markdown(comp: ComparisonReport, lang: str = "en") -> str:
             "",
             "## 1. 核心指标变化",
             "",
-            f"| 指标 | {comp.baseline_label} | {comp.candidate_label} | 变化量 | 变化率 (%) |",
+            f"| 指标 | {_md_cell(comp.baseline_label)} | {_md_cell(comp.candidate_label)} | 变化量 | 变化率 (%) |",
             "| :--- | ---: | ---: | ---: | ---: |",
         ]
     else:
@@ -375,7 +380,7 @@ def render_comparison_markdown(comp: ComparisonReport, lang: str = "en") -> str:
             "",
             "## 1. Metric Delta Summary",
             "",
-            f"| Metric | {comp.baseline_label} | {comp.candidate_label} | Delta | Change (%) |",
+            f"| Metric | {_md_cell(comp.baseline_label)} | {_md_cell(comp.candidate_label)} | Delta | Change (%) |",
             "| :--- | ---: | ---: | ---: | ---: |",
         ]
     for m in comp.metric_diffs:
@@ -391,7 +396,7 @@ def render_comparison_markdown(comp: ComparisonReport, lang: str = "en") -> str:
             c_str = f"{m.candidate:.2f} {m.unit}"
             d_str = f"{sign}{m.delta:.2f} {m.unit}"
         pct_str = "N/A" if (m.baseline == 0 and m.delta != 0) else f"{sign}{m.delta_pct:.1f}%"
-        lines.append(f"| {metric_label} | `{b_str}` | `{c_str}` | `{d_str}` | `{pct_str}` |")
+        lines.append(f"| {_md_cell(metric_label)} | `{b_str}` | `{c_str}` | `{d_str}` | `{pct_str}` |")
 
     if is_zh:
         def _fmt_cats_zh(cats: List[str]) -> str:

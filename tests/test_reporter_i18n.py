@@ -487,3 +487,29 @@ def test_batch5_i18n_safety_structured_evidence_and_comparison_formatting() -> N
     assert "`N/A`" in md_zh and "+0.0%" not in md_zh
     assert "['RAGGED_LOOP']" not in md_zh and "动态形状串行循环 (`RAGGED_LOOP`)" in md_zh
     assert "- **仍存在瓶颈**：无" in md_zh
+
+    # 5. Pipe characters in finding titles / comparison labels must be escaped inside Markdown tables
+    pipe_finding = Finding(
+        id="ROOFLINE_OP_1",
+        category="ROOFLINE_OP",
+        title="Hot compute operator `aten::mm` at `[param|alex_net|0|forward]` (50.0% of step)",
+        severity=Severity.P0,
+        estimated_step_gain_ms=10.0,
+        summary="summary",
+        evidence={"op_name": "aten::mm", "call_site": "[param|alex_net|0|forward]", "bound_type": "compute", "step_share_pct": 50.0},
+        root_cause="rc",
+    )
+    pipe_md = render_markdown_report(DiagnosisReport(ir=UnifiedTraceIR(source_paths=["a.json"]), findings=[pipe_finding]), lang="en")
+    table_rows = [ln for ln in pipe_md.splitlines() if ln.startswith("| 🔴 P0 |")]
+    assert len(table_rows) == 1
+    assert r"[param\|alex_net\|0\|forward]" in table_rows[0]
+
+    comp_pipe = ComparisonReport(
+        baseline_label="Run|A",
+        candidate_label="Run|B",
+        baseline_report=dummy,
+        candidate_report=dummy,
+        metric_diffs=[],
+    )
+    comp_pipe_md = render_comparison_markdown(comp_pipe, lang="en")
+    assert r"| Metric | Run\|A | Run\|B | Delta | Change (%) |" in comp_pipe_md
