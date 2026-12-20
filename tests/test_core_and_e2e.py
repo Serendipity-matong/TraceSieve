@@ -632,15 +632,21 @@ def test_discover_trace_files_ignores_non_trace_sidecar_json(tmp_path: Path) -> 
     (tmp_path / "metadata.json").write_text(json.dumps({"steps": [0, 1]}), encoding="utf-8")
     (tmp_path / "execution_details.json").write_text(json.dumps({"graph_count": 4}), encoding="utf-8")
     (tmp_path / "custom_metrics.json").write_text(json.dumps({"throughput": 1234.5}), encoding="utf-8")
+    (tmp_path / "arbitrary_list.json").write_text(json.dumps([{"name": "not_a_trace"}]), encoding="utf-8")
     (tmp_path / "broken.json.gz").write_bytes(b"not valid gzip")
     (tmp_path / "rank_0.json").write_text(json.dumps({"traceEvents": []}), encoding="utf-8")
     with gzip.open(tmp_path / "rank_1.json.gz", "wt", encoding="utf-8") as f:
         json.dump({"schemaVersion": 1, "traceEvents": []}, f)
+    (tmp_path / "rank_2.json").write_text(
+        json.dumps([{"ph": "X", "cat": "kernel", "name": "gemm", "ts": 0.0, "dur": 100.0}]),
+        encoding="utf-8",
+    )
 
     found = discover_trace_files(tmp_path)
-    assert sorted(found.keys()) == [0, 1]
+    assert sorted(found.keys()) == [0, 1, 2]
     assert Path(found[0]).name == "rank_0.json"
     assert Path(found[1]).name == "rank_1.json.gz"
+    assert Path(found[2]).name == "rank_2.json"
 
 
 def test_rocm_hip_rccl_and_trailing_idle_in_native_analyzers_and_loader(tmp_path: Path) -> None:

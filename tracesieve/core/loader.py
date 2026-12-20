@@ -68,13 +68,24 @@ def discover_trace_files(path: str | Path) -> Dict[int, str]:
 
 
 def _is_kineto_trace_file(filepath: Path) -> bool:
-    """Fast streaming check that a .json/.json.gz file contains a Kineto `traceEvents` key."""
+    """Fast streaming check that a .json/.json.gz file is a Chrome/Kineto trace (object or event list)."""
     needle = b'"traceEvents"'
     overlap = len(needle)
     opener = gzip.open if filepath.name.endswith(".gz") else open
     try:
         with opener(filepath, "rb") as f:
-            prev = b""
+            first_chunk = f.read(65536)
+            if not first_chunk:
+                return False
+            stripped = first_chunk.lstrip()
+            if stripped.startswith(b"["):
+                # Top-level JSON array Chrome trace: verify event-like fields to reject arbitrary JSON arrays
+                return b'"ph"' in first_chunk and (
+                    b'"ts"' in first_chunk or b'"cat"' in first_chunk or b'"pid"' in first_chunk
+                )
+            if needle in first_chunk:
+                return True
+            prev = first_chunk[-overlap:]
             while True:
                 chunk = f.read(65536)
                 if not chunk:
