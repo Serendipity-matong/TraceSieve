@@ -583,7 +583,7 @@ def test_multi_rank_pin_rank_and_straggler_capability_reprobe(tmp_path: Path, mo
 
     observed_cp_ranks = []
 
-    def fake_cp(events, rank=0, annotation=None, instance_id=0, main_pid=None):
+    def fake_cp(events, rank=0, annotation=None, instance_id=0, main_pid=None, step_id=None):
         observed_cp_ranks.append(rank)
         return CriticalPathResult(
             critical_path=CriticalPathInfo(
@@ -612,7 +612,7 @@ def test_multi_rank_pin_rank_and_straggler_capability_reprobe(tmp_path: Path, mo
     assert rep_straggler.ir.critical_path.rank == 1
 
     # 3. Defensive rank-mismatch guard skips misaligned CP alignment with a warning
-    def fake_cp_mismatch(events, rank=0, annotation=None, instance_id=0, main_pid=None):
+    def fake_cp_mismatch(events, rank=0, annotation=None, instance_id=0, main_pid=None, step_id=None):
         return CriticalPathResult(
             critical_path=CriticalPathInfo(succeeded=True, rank=1, cp_intervals=[(1025.0, 1925.0)]),
             cp_correlations={2},

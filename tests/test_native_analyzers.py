@@ -771,3 +771,20 @@ def test_engine_warns_when_requested_step_not_found(tmp_path) -> None:
     rep = analyze_trace(p, step=99, enable_critical_path=True)
     assert rep.ir.step_summary.step_id == 1
     assert any("Requested step 99 not found" in w for w in rep.ir.warnings)
+
+    # Exact step_id selection must not be shifted by an earlier unnumbered `ProfilerStep` annotation
+    shifted_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep", "pid": 1, "tid": 1, "ts": 0.0, "dur": 5_000.0},
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#1", "pid": 1, "tid": 1, "ts": 10_000.0, "dur": 10_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 10_100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "step1_k", "pid": 0, "tid": 7, "ts": 10_120.0, "dur": 5_000.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "user_annotation", "name": "ProfilerStep#2", "pid": 1, "tid": 1, "ts": 30_000.0, "dur": 12_000.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 30_100.0, "dur": 10.0, "args": {"correlation": 2}},
+        {"ph": "X", "cat": "kernel", "name": "step2_k", "pid": 0, "tid": 7, "ts": 30_120.0, "dur": 11_900.0, "args": {"correlation": 2, "stream": 7}},
+    ]
+    p2 = tmp_path / "step_shifted.json"
+    p2.write_text(json.dumps({"traceEvents": shifted_events}), encoding="utf-8")
+    rep2 = analyze_trace(p2, step=2, enable_critical_path=True)
+    assert rep2.ir.critical_path.succeeded is True
+    assert abs(rep2.ir.critical_path.total_cp_duration_us - 12_020.0) < 50.0
+    assert rep2.ir.critical_path.step_instance_id == 2

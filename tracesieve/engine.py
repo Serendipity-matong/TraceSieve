@@ -100,6 +100,7 @@ def analyze_trace(
 
     # 3. Native step-scoped causal Critical Path DAG
     cp_instance_id = 0 if annotation is not None else chosen_step_idx
+    cp_step_id = None if annotation is not None else chosen_step
     cp_res = (
         analyze_critical_path(
             focus_index,
@@ -107,6 +108,7 @@ def analyze_trace(
             annotation=annotation,
             instance_id=cp_instance_id,
             main_pid=resolved_main_pid,
+            step_id=cp_step_id,
         )
         if enable_critical_path
         else None

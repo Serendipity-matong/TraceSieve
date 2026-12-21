@@ -18,6 +18,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.intervals import keep_outermost_intervals, merge_intervals
@@ -51,40 +52,54 @@ class _GpuEv:
     bound_by: str  # gpu_compute | gpu_communication | gpu_memcpy
 
 
+_STEP_RE = re.compile(r"^ProfilerStep\s*#\s*(\d+)$")
+
+
 def _find_annotation_windows(
     idx: TraceIndex,
     annotation: str,
     main_pid: Optional[str],
-) -> List[Tuple[float, float, str, str]]:
-    """Return sorted list of `(ts, end, pid, tid)` for matching annotation instances."""
-    matches: List[Tuple[float, float, str, str]] = []
+) -> List[Tuple[float, float, str, str, Optional[int]]]:
+    """Return sorted list of `(ts, end, pid, tid, parsed_step_id)` for matching annotation instances."""
+    matches: List[Tuple[float, float, str, str, Optional[int]]] = []
     is_step = annotation == "ProfilerStep"
     for sp in idx.host_spans:
         if sp.cat != "user_annotation" or sp.dur <= 0:
             continue
         if main_pid is not None and sp.pid and sp.pid != main_pid:
             continue
+        parsed_sid: Optional[int] = None
         if is_step:
             if not sp.name.startswith("ProfilerStep"):
                 continue
+            m = _STEP_RE.match(sp.name)
+            if m:
+                parsed_sid = int(m.group(1))
         elif annotation not in sp.name:
             continue
-        matches.append((sp.ts, sp.end, sp.pid, sp.tid))
+        matches.append((sp.ts, sp.end, sp.pid, sp.tid, parsed_sid))
     for op in idx.cpu_ops:
         if op.dur <= 0:
             continue
         if main_pid is not None and op.pid and op.pid != main_pid:
             continue
+        parsed_sid = None
         if is_step:
             if not op.name.startswith("ProfilerStep"):
                 continue
+            m = _STEP_RE.match(op.name)
+            if m:
+                parsed_sid = int(m.group(1))
         elif annotation not in op.name:
             continue
-        matches.append((op.ts, op.end, op.pid, op.tid))
+        matches.append((op.ts, op.end, op.pid, op.tid, parsed_sid))
     matches.sort(key=lambda x: (x[0], -(x[1] - x[0])))
-    kept: List[Tuple[float, float, str, str]] = []
+    kept: List[Tuple[float, float, str, str, Optional[int]]] = []
     for m in matches:
         if kept and m[0] >= kept[-1][0] and m[1] <= kept[-1][1]:
+            # Prefer a numbered ProfilerStep#N metadata over an identically-bounded unnumbered span
+            if kept[-1][4] is None and m[4] is not None and abs(m[0] - kept[-1][0]) <= 1.0 and abs(m[1] - kept[-1][1]) <= 1.0:
+                kept[-1] = m
             continue
         kept.append(m)
     return kept
@@ -140,6 +155,7 @@ def analyze_critical_path(
     annotation: Optional[str] = None,
     instance_id: int = 0,
     main_pid: Optional[str] = None,
+    step_id: Optional[int] = None,
 ) -> CriticalPathResult:
     """Reconstruct the causal critical path over a target step/annotation window."""
     idx = ensure_trace_index(source)
@@ -155,7 +171,12 @@ def analyze_critical_path(
         return res
 
     chosen_idx = instance_id if 0 <= instance_id < len(windows) else 0
-    win_start, win_end, win_pid, win_tid = windows[chosen_idx]
+    if step_id is not None and target_ann == "ProfilerStep":
+        for wi, w in enumerate(windows):
+            if w[4] == step_id:
+                chosen_idx = wi
+                break
+    win_start, win_end, win_pid, win_tid, _ = windows[chosen_idx]
     cp.step_annotation = target_ann
     cp.step_instance_id = chosen_idx
 
