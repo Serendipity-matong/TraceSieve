@@ -542,3 +542,23 @@ def test_batch5_i18n_safety_structured_evidence_and_comparison_formatting() -> N
     assert "Matrix Core (MFMA)" in zh_sum and "rocprofv3" in zh_sum
     assert "TF32" not in zh_rc and "ncu" not in " ".join(zh_recs)
     assert "ROCm/`miopen`" in zh_recs[0]
+
+    # 7. Chinese summary table uses "主机 CPU 长阻塞" for coarse host stalls instead of contradicting "发射/调度"
+    coarse_f = Finding(
+        id="LAUNCH_OVERHEAD_1",
+        category="LAUNCH_OVERHEAD",
+        title="Long host CPU blocking stalls leaving GPU idle (120.00ms across 1 stalls, 60.0% of step)",
+        severity=Severity.P0,
+        estimated_step_gain_ms=72.0,
+        summary="coarse stall",
+        evidence={
+            "starved_idle_ms": 120.0,
+            "starved_idle_pct": 60.0,
+            "is_coarse_host_stall": True,
+            "coarse_stall_count": 1,
+            "coarse_stall_ms": 120.0,
+        },
+        root_cause="rc",
+    )
+    coarse_md_zh = render_markdown_report(DiagnosisReport(ir=UnifiedTraceIR(source_paths=["a.json"]), findings=[coarse_f]), lang="zh")
+    assert "`LAUNCH_OVERHEAD` (主机 CPU 长阻塞)" in coarse_md_zh

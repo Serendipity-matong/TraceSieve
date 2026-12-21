@@ -303,7 +303,12 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
         for f in report.findings:
             cp_flag = "✅" if f.critical_path_backed else "—"
             title, _, _, _, _ = localize_finding(f, code)
-            cat_cell = f"`{f.category}` ({CATEGORY_LABELS_ZH[f.category]})" if (is_zh and f.category in CATEGORY_LABELS_ZH) else f"`{f.category}`"
+            if is_zh and f.category == "LAUNCH_OVERHEAD" and f.evidence.get("is_coarse_host_stall"):
+                cat_cell = f"`{f.category}` (主机 CPU 长阻塞)"
+            elif is_zh and f.category in CATEGORY_LABELS_ZH:
+                cat_cell = f"`{f.category}` ({CATEGORY_LABELS_ZH[f.category]})"
+            else:
+                cat_cell = f"`{f.category}`"
             lines.append(
                 f"| {_BADGE[f.severity]} | {cat_cell} | `~{f.estimated_step_gain_ms:.2f} ms` | {cp_flag} | {_md_cell(title)} |"
             )
