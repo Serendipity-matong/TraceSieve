@@ -137,15 +137,19 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
                 f"（该方向关联算子总 GPU 耗时 {_fmt_ms(dp_op_ms)}，占比 {dp_share:.1f}%）"
             )
 
+    is_rocm = backend in ("miopen", "rocblas", "ck")
+    hw_unit = "Matrix Core (MFMA)" if is_rocm else "Tensor Core"
+    profiler_tool = "`rocprofv3`" if is_rocm else "Nsight Compute（`ncu`）"
     summary = (
-        f"计算算子族 `{fam}`（后端 `{backend}`）共发射 {tot_cnt} 次非 Tensor Core 标量/SIMT kernel，"
+        f"计算算子族 `{fam}`（后端 `{backend}`）共发射 {tot_cnt} 次非 {hw_unit} 标量/SIMT kernel，"
         f"累计 {_fmt_ms(tot_ms)}（占分析窗口 {share:.1f}%；该算子族关联总 GPU 耗时 {_fmt_ms(fam_gpu_ms)}）。"
         + ("；".join(dir_parts) + "。" if dir_parts else "")
-        + "注意：trace 中的 kernel 名称仅可识别执行路径，实际 Tensor Core 利用率需使用硬件计数器（如 `ncu`）实测。"
+        + f"注意：trace 中的 kernel 名称仅可识别执行路径，实际 {hw_unit} 利用率需使用硬件计数器（如 {profiler_tool}）实测。"
     )
     root_cause = (
-        f"`{fam}` 的主要计算 kernel 走到了标量/SIMT 路径（非 Tensor Core），未能使用 TF32/BF16/FP16 Tensor Core 加速。"
-        "Kernel 名称只能确认派发路径，实际 Tensor Core 利用率需通过 Nsight Compute（`ncu`）硬件计数器验证。"
+        f"`{fam}` 的主要计算 kernel 走到了标量/SIMT 路径（非 {hw_unit}），未能使用 "
+        + ("BF16/FP16 Matrix Core" if is_rocm else "TF32/BF16/FP16 Tensor Core")
+        + f" 加速。Kernel 名称只能确认派发路径，实际 {hw_unit} 利用率需通过 {profiler_tool} 硬件计数器验证。"
     )
 
     if backend == "spconv":
@@ -154,6 +158,8 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
         hint = "对于 PyTorch/cuBLAS 矩阵乘，检查 `torch.backends.cuda.matmul.allow_tf32 = True`（或 `torch.set_float32_matmul_precision('high')`）以及 `torch.amp.autocast` 混合精度配置。"
     elif backend == "cudnn":
         hint = "对于 PyTorch/cuDNN 卷积，检查 `torch.backends.cudnn.allow_tf32 = True`、`torch.amp.autocast`（BF16/FP16）以及通道维 8/16 对齐。"
+    elif is_rocm:
+        hint = f"对于 ROCm/`{backend}` 算子，将输入与权重切到 BF16/FP16（`torch.amp.autocast`）并核查矩阵/通道维对齐，使算子派发到 Matrix Core (MFMA) kernel 而非标量 FP32。"
     elif backend == "sdpa":
         hint = "对于 Attention/SDPA，排查为何绕过了 FlashAttention / Memory-Efficient 后端（如 FP32 输入、自定义 mask 或不支持的 head_dim），尽量切至 BF16/FP16。"
     else:
@@ -162,7 +168,7 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
     recs = [
         hint,
         "用相同输入与相同的 checkpoint 保存配置跑一次开关前后的控制变量 A/B 对照：分别检查前向与反向 kernel 名称是否切离标量/SIMT 路径、耗时降低幅度，以及数值精度/收敛是否可接受。",
-        "确认 kernel 路径切换后，再使用 Nsight Compute（`ncu`）硬件计数器测量实际 Tensor Core 利用率。",
+        f"确认 kernel 路径切换后，再使用 {profiler_tool} 硬件计数器测量实际 {hw_unit} 利用率。",
     ]
     return title, summary, root_cause, recs, []
 

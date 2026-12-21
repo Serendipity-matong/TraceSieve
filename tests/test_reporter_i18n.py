@@ -513,3 +513,32 @@ def test_batch5_i18n_safety_structured_evidence_and_comparison_formatting() -> N
     )
     comp_pipe_md = render_comparison_markdown(comp_pipe, lang="en")
     assert r"| Metric | Run\|A | Run\|B | Delta | Change (%) |" in comp_pipe_md
+
+    # 6. Chinese localization for ROCm scalar compute backends uses Matrix Core / rocprofv3 (not TF32 / ncu)
+    rocm_f = Finding(
+        id="SCALAR_COMPUTE_PATH_1",
+        category="SCALAR_COMPUTE_PATH",
+        title="`conv` forward hit non-Tensor-Core scalar/SIMT kernels (80.00ms)",
+        severity=Severity.P0,
+        estimated_step_gain_ms=32.0,
+        summary="rocm scalar",
+        evidence={
+            "compute_family": "conv",
+            "backend": "miopen",
+            "total_scalar_simt_kernel_count": 4,
+            "total_scalar_simt_ms": 80.0,
+            "total_family_gpu_ms": 80.0,
+            "scalar_simt_window_share_pct": 80.0,
+            "forward": {
+                "scalar_simt_kernel_count": 4,
+                "scalar_simt_total_ms": 80.0,
+                "op_total_gpu_ms": 80.0,
+                "scalar_simt_share_of_op_gpu_pct": 100.0,
+            },
+        },
+        root_cause="rc",
+    )
+    _, zh_sum, zh_rc, zh_recs, _ = localize_finding(rocm_f, "zh")
+    assert "Matrix Core (MFMA)" in zh_sum and "rocprofv3" in zh_sum
+    assert "TF32" not in zh_rc and "ncu" not in " ".join(zh_recs)
+    assert "ROCm/`miopen`" in zh_recs[0]
