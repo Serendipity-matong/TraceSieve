@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
-from ..core.intervals import overlaps_any_span
+from ..core.intervals import merge_intervals, overlaps_any_span
 from ..schema import Finding, IdleGapRecord, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
@@ -14,14 +14,14 @@ class SyncDrainDetector(BaseDetector):
     name = "sync_drain"
 
     def detect(self, ir: UnifiedTraceIR) -> List[Finding]:
-        ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
-        dl_spans = ir.dataloader_profile.main_wait_spans
+        ckpt_spans = merge_intervals([(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves])
+        dl_spans = merge_intervals(ir.dataloader_profile.main_wait_spans)
         sync_gaps = [
             g
             for g in ir.idle_gaps
             if (g.drain_type == "sync_drain" or g.sync_call_name is not None)
-            and not overlaps_any_span(g.start_us, g.end_us, ckpt_spans)
-            and not overlaps_any_span(g.start_us, g.end_us, dl_spans)
+            and not overlaps_any_span(g.start_us, g.end_us, ckpt_spans, is_merged=True)
+            and not overlaps_any_span(g.start_us, g.end_us, dl_spans, is_merged=True)
         ]
         if not sync_gaps:
             return []

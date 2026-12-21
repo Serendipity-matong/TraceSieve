@@ -788,3 +788,20 @@ def test_engine_warns_when_requested_step_not_found(tmp_path) -> None:
     assert rep2.ir.critical_path.succeeded is True
     assert abs(rep2.ir.critical_path.total_cp_duration_us - 12_020.0) < 50.0
     assert rep2.ir.critical_path.step_instance_id == 2
+
+
+def test_interval_overlap_us_binary_search_edges_and_speed() -> None:
+    """`interval_overlap_us` must handle all boundary cases accurately in O(log N + k)."""
+    from tracesieve.core.intervals import interval_overlap_us, overlaps_any_span
+
+    spans = [(0.0, 10.0), (20.0, 30.0), (40.0, 50.0)]
+    assert interval_overlap_us(-10.0, -5.0, spans) == 0.0
+    assert interval_overlap_us(10.0, 20.0, spans) == 0.0
+    assert interval_overlap_us(5.0, 8.0, spans) == 3.0
+    assert interval_overlap_us(25.0, 45.0, spans) == 10.0
+    assert interval_overlap_us(-5.0, 60.0, spans) == 30.0
+    assert overlaps_any_span(22.0, 28.0, spans, is_merged=True) is True
+    assert overlaps_any_span(12.0, 18.0, spans, is_merged=True) is False
+
+    big = [(i * 10.0, i * 10.0 + 4.0) for i in range(20_000)]
+    assert interval_overlap_us(199_991.0, 199_993.0, big) == 2.0

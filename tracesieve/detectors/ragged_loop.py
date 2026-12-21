@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List
 
-from ..core.intervals import overlaps_any_span
+from ..core.intervals import merge_intervals, overlaps_any_span
 from ..schema import Finding, OpAggregateRecord, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
@@ -52,8 +52,8 @@ class RaggedLoopDetector(BaseDetector):
             return []
 
         # Index non-sync/non-checkpoint/non-DataLoader idle gaps by best-matching call site (at most 1 site per gap)
-        ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
-        dl_spans = ir.dataloader_profile.main_wait_spans
+        ckpt_spans = merge_intervals([(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves])
+        dl_spans = merge_intervals(ir.dataloader_profile.main_wait_spans)
         idle_by_site_us: Dict[str, float] = defaultdict(float)
         cp_idle_by_site_us: Dict[str, float] = defaultdict(float)
         for gap in ir.idle_gaps:
@@ -63,7 +63,7 @@ class RaggedLoopDetector(BaseDetector):
                 continue
             if "dataloader" in (gap.covering_cpu_op or "").lower() or "dataloader" in (gap.call_stack or "").lower():
                 continue
-            if overlaps_any_span(gap.start_us, gap.end_us, ckpt_spans) or overlaps_any_span(gap.start_us, gap.end_us, dl_spans):
+            if overlaps_any_span(gap.start_us, gap.end_us, ckpt_spans, is_merged=True) or overlaps_any_span(gap.start_us, gap.end_us, dl_spans, is_merged=True):
                 continue
             stack = gap.call_stack or gap.covering_cpu_op or ""
             if not stack:

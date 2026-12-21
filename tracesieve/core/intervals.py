@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import List, Sequence, Tuple
 
 
@@ -38,11 +39,17 @@ def interval_overlap_us(
     end: float,
     sorted_intervals: Sequence[Tuple[float, float]],
 ) -> float:
-    """Compute total overlap between `[start, end]` and a sorted list of disjoint intervals."""
+    """Compute total overlap between `[start, end]` and a sorted list of disjoint intervals in O(log N + k)."""
     if end <= start or not sorted_intervals:
         return 0.0
+    n = len(sorted_intervals)
+    idx = bisect_right(sorted_intervals, (start, float("inf")))
+    if idx > 0:
+        idx -= 1
     total = 0.0
-    for s, e in sorted_intervals:
+    while idx < n:
+        s, e = sorted_intervals[idx]
+        idx += 1
         if e <= start:
             continue
         if s >= end:
@@ -58,9 +65,12 @@ def overlaps_any_span(
     end_us: float,
     spans: Sequence[Tuple[float, float]],
     min_ratio: float = 0.5,
+    *,
+    is_merged: bool = False,
 ) -> bool:
     """Return True if at least `min_ratio` of `[start_us, end_us]` overlaps `spans`."""
     dur = end_us - start_us
     if dur <= 0 or not spans:
         return False
-    return interval_overlap_us(start_us, end_us, merge_intervals(spans)) >= min_ratio * dur
+    merged = spans if is_merged else merge_intervals(spans)
+    return interval_overlap_us(start_us, end_us, merged) >= min_ratio * dur

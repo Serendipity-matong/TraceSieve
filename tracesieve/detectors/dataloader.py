@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from ..core.intervals import overlaps_any_span
+from ..core.intervals import merge_intervals, overlaps_any_span
 from ..schema import DataLoaderProfile, Finding, Severity, UnifiedTraceIR
 from .base import BaseDetector, classify_severity
 
@@ -34,11 +34,11 @@ class DataLoaderStarvationDetector(BaseDetector):
         # Count idle gaps attributed to main-process DataLoader wait either geometrically
         # (overlapping `main_wait_spans`, preserving inner-frame call stacks like `scipy.zoom`)
         # or by name fallback when `main_wait_spans` is absent.
-        dl_spans = dl.main_wait_spans
+        dl_spans = merge_intervals(dl.main_wait_spans)
         dl_idle_us = 0.0
         dl_cp_idle_us = 0.0
         for g in ir.idle_gaps:
-            in_dl_span = bool(dl_spans and overlaps_any_span(g.start_us, g.end_us, dl_spans))
+            in_dl_span = bool(dl_spans and overlaps_any_span(g.start_us, g.end_us, dl_spans, is_merged=True))
             if in_dl_span or _is_main_dl_gap(g.covering_cpu_op, g.call_stack):
                 dl_idle_us += g.dur_us
                 if g.on_critical_path:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import AbstractSet, List, Tuple
 
-from ..core.intervals import overlaps_any_span
+from ..core.intervals import merge_intervals, overlaps_any_span
 from ..schema import ComputeFamilyProfile, Finding, IdleGapRecord, Severity, UnifiedTraceIR
 
 
@@ -47,8 +47,8 @@ def filter_non_sync_idle_gaps(
 
     Returns `(gaps, total_gap_us, cp_gap_us, effective_us, cp_backed)`.
     """
-    ckpt_spans = [(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves]
-    dl_spans = ir.dataloader_profile.main_wait_spans
+    ckpt_spans = merge_intervals([(s.start_us, s.end_us) for s in ir.checkpoint_profile.saves])
+    dl_spans = merge_intervals(ir.dataloader_profile.main_wait_spans)
     matched: List[IdleGapRecord] = []
     for g in ir.idle_gaps:
         if g.drain_type == "sync_drain" or g.sync_call_name is not None:
@@ -57,9 +57,9 @@ def filter_non_sync_idle_gaps(
             continue
         if "dataloader" in (g.covering_cpu_op or "").lower() or "dataloader" in (g.call_stack or "").lower():
             continue
-        if overlaps_any_span(g.start_us, g.end_us, dl_spans):
+        if overlaps_any_span(g.start_us, g.end_us, dl_spans, is_merged=True):
             continue
-        if overlaps_any_span(g.start_us, g.end_us, ckpt_spans):
+        if overlaps_any_span(g.start_us, g.end_us, ckpt_spans, is_merged=True):
             continue
         matched.append(g)
 
