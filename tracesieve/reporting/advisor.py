@@ -212,7 +212,7 @@ class OpenAICompatClient:
 
 
 _ROCM_MARKER_RE = re.compile(
-    r"(?<![a-z0-9])(?:rocm|rocblas|hipblas|miopen|rccl|gfx9|ck::|ck_|ck(?![a-z0-9_])"
+    r"(?<![a-z0-9])(?:rocm|rocblas|hipblas|miopen|rccl|gfx9|cijk_|_zn2ck|xdl_cshuffle|__hip_|igemm_|ck::|ck_|ck(?![a-z0-9_])"
     r"|hip(?:launch|stream|device|event|free|malloc|memcpy|memset|host|graph))",
     re.IGNORECASE,
 )

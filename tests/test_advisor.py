@@ -222,6 +222,15 @@ def test_advisor_review_hardening_think_tags_redaction_and_en_formatting(monkeyp
     ]
     assert build_diagnosis_digest(rep_ck)["window"]["backend"] == "rocm"
 
+    # MI250/MI300 Tensile `Cijk_` kernel must classify as `rocm` even alongside hipified `*_cuda` elementwise names
+    rep_tensile = _sample_report()
+    rep_tensile.ir.idle_gaps[0].sync_call_name = None
+    rep_tensile.ir.op_aggregates[0].kernel_breakdown = [
+        KernelMatchStat(kernel_name="direct_copy_kernel_cuda", count=2, total_us=100.0, exec_path="other"),
+        KernelMatchStat(kernel_name="Cijk_Alik_Bljk_SB_MT64x16x32_MI16x16x1", count=4, total_us=5_000.0, exec_path="tensor_core"),
+    ]
+    assert build_diagnosis_digest(rep_tensile)["window"]["backend"] == "rocm"
+
     # 3. <think> block with braces must not break JSON parsing; EN uses ASCII colon and English fallback title
     class FakeThinkingClient:
         def complete(self, messages: List[Dict[str, str]]) -> str:
