@@ -49,7 +49,50 @@ _NON_CONV_CUDNN_TOKENS = (
 )
 
 
-def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, str]]:
+_CK_PREFIX_RE = re.compile(r"(?<![a-z0-9])ck_")
+_ROCM_TRACE_MARKERS = (
+    "cijk_",
+    "_zn2ck",
+    "xdl_cshuffle",
+    "__hip_",
+    "igemm_",
+    "miopen",
+    "rccl",
+    "rocblas",
+    "hipblas",
+)
+
+
+def _is_ck_kernel(klow: str) -> bool:
+    return (
+        "ck::" in klow
+        or "_zn2ck" in klow
+        or "xdl_cshuffle" in klow
+        or bool(_CK_PREFIX_RE.search(klow))
+    )
+
+
+def _detect_rocm_trace(idx: Any) -> bool:
+    for rt in idx.runtime_events:
+        if rt.cat == "hip_runtime" or rt.name.lower().startswith("hip"):
+            return True
+    for g in idx.gpu_events:
+        klow = g.name.lower()
+        if any(m in klow for m in _ROCM_TRACE_MARKERS):
+            return True
+    for op in idx.cpu_ops:
+        olow = op.name.lower()
+        if "miopen" in olow or "rocm" in olow:
+            return True
+    return False
+
+
+def _classify_compute_family(
+    op_name: str,
+    kname: str,
+    *,
+    is_rocm: bool = False,
+) -> Optional[Tuple[str, str]]:
     """Map any compute CPU op / GPU kernel to a canonical (family, backend) pair shared by forward & backward."""
     olow = op_name.lower()
     klow = kname.lower()
@@ -76,13 +119,24 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
         not is_non_conv_cudnn
         and any(
             t in klow
-            for t in ("scudnn", "cudnn_conv", "miopen", "convolve_", "winograd", "dgrad", "wgrad", "fprop", "implicit_gemm")
+            for t in (
+                "scudnn",
+                "cudnn_conv",
+                "miopen",
+                "igemm_",
+                "convolve_",
+                "winograd",
+                "dgrad",
+                "wgrad",
+                "fprop",
+                "implicit_gemm",
+            )
         )
     ):
-        if "miopen" in olow or "miopen" in klow:
-            conv_backend = "miopen"
-        elif "ck::" in klow or re.search(r"(?<![a-z0-9])ck_", klow):
+        if _is_ck_kernel(klow):
             conv_backend = "ck"
+        elif "miopen" in olow or "miopen" in klow or "igemm_" in klow or is_rocm:
+            conv_backend = "miopen"
         else:
             conv_backend = "cudnn"
         return ("conv", conv_backend)
@@ -99,12 +153,14 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
             "bmmbackward",
         )
     ) or any(t in klow for t in ("sgemm", "hgemm", "gemm", "cublas", "rocblas", "hipblas", "cijk_")):
-        if any(t in klow for t in ("rocblas", "hipblas", "cijk_", "tensile")):
-            backend = "rocblas"
-        elif "ck::" in klow or re.search(r"(?<![a-z0-9])ck_", klow):
+        if _is_ck_kernel(klow):
             backend = "ck"
+        elif any(t in klow for t in ("rocblas", "hipblas", "cijk_", "tensile")) or "rocm" in olow or "rocm" in klow:
+            backend = "rocblas"
         elif "cutlass" in klow:
             backend = "cutlass"
+        elif is_rocm:
+            backend = "rocblas"
         else:
             backend = "cublas"
         return ("gemm", backend)
@@ -114,7 +170,7 @@ def _classify_compute_family(op_name: str, kname: str) -> Optional[Tuple[str, st
         base = _EVAL_FN_PREFIX_RE.sub("", op_name).strip()
         base = _BWD_SUFFIX_RE.sub("", base).strip(" :._")
         fam = base if base else "custom_compute"
-        backend = "cutlass" if "cutlass" in klow else "generic"
+        backend = "ck" if _is_ck_kernel(klow) else ("cutlass" if "cutlass" in klow else "generic")
         return (fam, backend)
     return None
 
@@ -135,6 +191,7 @@ def extract_compute_path_profile(
     """Scan all GPU kernels linked to compute ops and break down scalar/SIMT vs. Tensor Core vs. total GPU time."""
     idx = ensure_trace_index(source)
     resolved_main = main_pid or idx.main_pid
+    is_rocm_trace = _detect_rocm_trace(idx)
 
     gpu_kernels = [
         (g.name, g.dur, g.corr, g.ext_id)
@@ -247,7 +304,7 @@ def extract_compute_path_profile(
                 ctx = (ext_ctx[0], ext_ctx[1])
 
         op_name = ctx[0] if ctx else ""
-        fam_info = _classify_compute_family(op_name, kname)
+        fam_info = _classify_compute_family(op_name, kname, is_rocm=is_rocm_trace)
         if fam_info is None:
             continue
         family, backend = fam_info
@@ -262,10 +319,9 @@ def extract_compute_path_profile(
 
         fb = fam_buckets.get(family)
         if fb is None:
-            fb = {"backend": backend, "dirs": {}, "op_names": set()}
+            fb = {"backend": backend, "backend_us": defaultdict(float), "dirs": {}, "op_names": set()}
             fam_buckets[family] = fb
-        elif fb["backend"] == "generic" and backend != "generic":
-            fb["backend"] = backend
+        fb["backend_us"][backend] += kdur
 
         db = fb["dirs"].get(direction)
         if db is None:
@@ -342,10 +398,17 @@ def extract_compute_path_profile(
             )
 
         parts = [p for p in dir_profiles.values() if p is not None]
+        b_us: Dict[str, float] = fb["backend_us"]
+        non_generic = [(b, u) for b, u in b_us.items() if b != "generic"]
+        chosen_backend = (
+            max(non_generic, key=lambda x: x[1])[0]
+            if non_generic
+            else fb["backend"]
+        )
         families.append(
             ComputeFamilyProfile(
                 family=family,
-                backend=fb["backend"],
+                backend=chosen_backend,
                 forward=dir_profiles["forward"],
                 backward=dir_profiles["backward"],
                 unknown=dir_profiles["unknown"],

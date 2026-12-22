@@ -440,3 +440,24 @@ def test_compute_path_labels_rocm_backends_and_handles_zero_dur_launch() -> None
     assert by_fam["conv"].forward is not None and by_fam["conv"].forward.scalar_simt_kernel_count == 1
     assert by_fam["gemm"].backend == "rocblas"
     assert by_fam["gemm"].forward is not None and by_fam["gemm"].forward.scalar_simt_kernel_count == 1
+
+    # Dominant backend by GPU time must win over an earlier default-labeled kernel (e.g., CUTLASS after aten::mm)
+    cutlass_events = [
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "pid": 1, "tid": 1, "ts": 100.0, "dur": 50.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 110.0, "dur": 5.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "generic_bias_kernel", "pid": 0, "tid": 7, "ts": 120.0, "dur": 100.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64>", "pid": 0, "tid": 7, "ts": 300.0, "dur": 50_000.0, "args": {"stream": 7}},
+    ]
+    prof_cut = extract_compute_path_profile(cutlass_events)
+    assert {f.family: f.backend for f in prof_cut.families}["gemm"] == "cutlass"
+
+    # Trace-level ROCm detection + mangled CK (`_ZN2ck...xdl_cshuffle`) + `vllm::rocm_unquantized_gemm`
+    rocm_mangled = [
+        {"ph": "X", "cat": "cpu_op", "name": "vllm::rocm_unquantized_gemm", "pid": 1, "tid": 1, "ts": 10.0, "dur": 20.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "hipLaunchKernel", "pid": 1, "tid": 1, "ts": 15.0, "dur": 2.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "_gemm_a16_w16_kernel", "pid": 0, "tid": 7, "ts": 20.0, "dur": 5_000.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "_ZN2ck16tensor_operation6device49kernel_grouped_conv_fwd_xdl_cshuffle", "pid": 0, "tid": 7, "ts": 6_000.0, "dur": 4_000.0, "args": {"stream": 7}},
+    ]
+    prof_rm = extract_compute_path_profile(rocm_mangled)
+    fams_rm = {f.family: f.backend for f in prof_rm.families}
+    assert fams_rm["gemm"] == "rocblas"
