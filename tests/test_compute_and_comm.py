@@ -461,3 +461,29 @@ def test_compute_path_labels_rocm_backends_and_handles_zero_dur_launch() -> None
     prof_rm = extract_compute_path_profile(rocm_mangled)
     fams_rm = {f.family: f.backend for f in prof_rm.families}
     assert fams_rm["gemm"] == "rocblas"
+
+    # End-to-end ROCm scalar compute-path report (EN & ZH) must use Matrix Core (MFMA) and rocprofv3
+    from tracesieve.detectors.compute_path import ScalarComputePathDetector
+    from tracesieve.reporting import render_markdown_report
+    from tracesieve.schema import DiagnosisReport, StepSummary, UnifiedTraceIR
+
+    rocm_ir = UnifiedTraceIR(
+        source_paths=["rocm_scalar.json"],
+        step_summary=StepSummary(total_time_us=25_000.0, compute_us=18_000.0, true_idle_us=7_000.0),
+        compute_path_profile=prof,
+    )
+    rocm_findings = ScalarComputePathDetector().detect(rocm_ir)
+    assert rocm_findings
+    for f in rocm_findings:
+        assert "Matrix Core (MFMA)" in f.title
+        assert "Matrix Core (MFMA)" in f.summary
+        assert "rocprofv3" in f.root_cause
+        assert "Tensor Core" not in f.title
+        assert "ncu" not in f.root_cause
+
+    rocm_report = DiagnosisReport(ir=rocm_ir, findings=rocm_findings)
+    md_en = render_markdown_report(rocm_report, lang="en")
+    md_zh = render_markdown_report(rocm_report, lang="zh")
+    assert "Matrix Core GPU Time" in md_en and "rocprofv3" in md_en and "Nsight Compute" not in md_en
+    assert "Matrix Core GPU 耗时" in md_zh and "rocprofv3" in md_zh and "Nsight Compute" not in md_zh
+    assert "非 Matrix Core (MFMA)" in md_zh

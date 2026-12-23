@@ -113,12 +113,31 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
     cp_prof = ir.compute_path_profile
     flagged_families = [fam for fam in cp_prof.families if fam.total_scalar_simt_kernel_count > 0]
     if flagged_families:
+        rocm_backends = ("miopen", "rocblas", "ck")
+        all_rocm = all(fam.backend in rocm_backends for fam in flagged_families)
+        has_rocm = any(fam.backend in rocm_backends for fam in flagged_families)
+        if all_rocm:
+            hw_unit = "Matrix Core (MFMA)"
+            hw_col = "Matrix Core"
+            profiler_zh = "`rocprofv3`"
+            profiler_en = "`rocprofv3`"
+        elif has_rocm:
+            hw_unit = "Tensor / Matrix Core"
+            hw_col = "Tensor/Matrix Core"
+            profiler_zh = "Nsight Compute / `ncu` 或 `rocprofv3`"
+            profiler_en = "Nsight Compute / `ncu` or `rocprofv3`"
+        else:
+            hw_unit = "Tensor Core"
+            hw_col = "Tensor Core"
+            profiler_zh = "Nsight Compute / `ncu`"
+            profiler_en = "Nsight Compute / `ncu`"
+
         if is_zh:
             lines.extend(
                 [
                     "### 计算执行路径拆解（标量/SIMT vs. 算子关联总 GPU 耗时）",
                     "",
-                    "| 计算算子族 | 方向 | 算子关联总 GPU 耗时 | 命中标量/SIMT 次数 | 标量/SIMT GPU 耗时 | 标量占比 | Tensor Core GPU 耗时 |",
+                    f"| 计算算子族 | 方向 | 算子关联总 GPU 耗时 | 命中标量/SIMT 次数 | 标量/SIMT GPU 耗时 | 标量占比 | {hw_col} GPU 耗时 |",
                     "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
                 ]
             )
@@ -127,7 +146,7 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
                 [
                     "### Compute Execution Path Breakdown (Scalar/SIMT vs. Total Linked Op GPU Time)",
                     "",
-                    "| Compute Family | Direction | Total Linked Op GPU | Matched Scalar/SIMT Kernels | Scalar/SIMT GPU Time | Scalar Share | Tensor Core GPU Time |",
+                    f"| Compute Family | Direction | Total Linked Op GPU | Matched Scalar/SIMT Kernels | Scalar/SIMT GPU Time | Scalar Share | {hw_col} GPU Time |",
                     "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
                 ]
             )
@@ -162,13 +181,13 @@ def render_markdown_report(report: DiagnosisReport, lang: str = "en") -> str:
                         )
         if is_zh:
             lines.append(
-                "- *说明*：Kernel 名称仅用于识别派发执行路径（标量/SIMT vs. Tensor Core）；"
-                "Tensor Core 的实际利用率需通过硬件性能计数器（如 Nsight Compute / `ncu`）实测。"
+                f"- *说明*：Kernel 名称仅用于识别派发执行路径（标量/SIMT vs. {hw_unit}）；"
+                f"{hw_unit} 的实际利用率需通过硬件性能计数器（如 {profiler_zh}）实测。"
             )
         else:
             lines.append(
-                "- *Note*: Kernel names identify the dispatched execution path (scalar/SIMT vs. Tensor Core); "
-                "actual Tensor Core utilization must be measured with hardware counters (e.g., Nsight Compute / `ncu`)."
+                f"- *Note*: Kernel names identify the dispatched execution path (scalar/SIMT vs. {hw_unit}); "
+                f"actual {hw_unit} utilization must be measured with hardware counters (e.g., {profiler_en})."
             )
         lines.append("")
 

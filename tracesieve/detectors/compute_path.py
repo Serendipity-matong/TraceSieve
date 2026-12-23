@@ -14,6 +14,9 @@ from ..schema import ComputeDirectionProfile, ComputeFamilyProfile, Finding, Sev
 from .base import BaseDetector, classify_severity, is_scalar_family_significant
 
 
+_ROCM_BACKENDS = ("miopen", "rocblas", "ck")
+
+
 def _fmt_dur(us: float) -> str:
     if us >= 1_000_000.0:
         return f"{us / 1e6:.2f}s"
@@ -21,6 +24,7 @@ def _fmt_dur(us: float) -> str:
 
 
 def _build_scalar_title(fam: ComputeFamilyProfile) -> str:
+    hw_unit = "Matrix Core (MFMA)" if fam.backend in _ROCM_BACKENDS else "Tensor Core"
     hits = [
         (tag, dp.scalar_simt_total_us)
         for tag, dp in (("fwd", fam.forward), ("bwd", fam.backward), ("unattributed", fam.unknown))
@@ -41,7 +45,7 @@ def _build_scalar_title(fam: ComputeFamilyProfile) -> str:
     else:
         parts = " + ".join(f"{_fmt_dur(us)} {tag}" for tag, us in hits)
         dur_label = f"{_fmt_dur(fam.total_scalar_simt_us)} total: {parts}" if "unattributed" in tags else parts
-    return f"`{fam.family}` {scope}hit non-Tensor-Core scalar/SIMT kernels ({dur_label})"
+    return f"`{fam.family}` {scope}hit non-{hw_unit} scalar/SIMT kernels ({dur_label})"
 
 
 def _direction_evidence(dp: ComputeDirectionProfile) -> Dict[str, Any]:
@@ -162,18 +166,24 @@ class ScalarComputePathDetector(BaseDetector):
                         f"({dp.scalar_simt_share_of_op_gpu_pct:.1f}%)"
                     )
 
+            is_rocm = fam.backend in _ROCM_BACKENDS
+            hw_unit = "Matrix Core (MFMA)" if is_rocm else "Tensor Core"
+            profiler_tool = "`rocprofv3`" if is_rocm else "Nsight Compute / `ncu`"
+            fast_path_label = "BF16/FP16 Matrix Core (MFMA)" if is_rocm else "TF32/BF16/FP16 Tensor Core"
+            precision_label = "precision" if is_rocm else "precision/TF32"
+
             evidence["measurement_caveat"] = (
-                "Kernel names identify the dispatched execution path (scalar/SIMT vs. Tensor Core); "
-                "actual Tensor Core utilization must be measured with hardware performance counters "
-                "(e.g., Nsight Compute / ncu)."
+                f"Kernel names identify the dispatched execution path (scalar/SIMT vs. {hw_unit}); "
+                f"actual {hw_unit} utilization must be measured with hardware performance counters "
+                f"(e.g., {profiler_tool})."
             )
 
             summary = (
                 f"Compute family `{fam.family}` ({fam.backend}) dispatched {fam.total_scalar_simt_kernel_count} "
-                f"non-Tensor-Core scalar/SIMT kernel call(s) totaling {_fmt_dur(fam.total_scalar_simt_us)} "
+                f"non-{hw_unit} scalar/SIMT kernel call(s) totaling {_fmt_dur(fam.total_scalar_simt_us)} "
                 f"({share * 100:.1f}% of window; total linked family GPU time {_fmt_dur(fam.total_family_gpu_us)}). "
                 + "; ".join(dir_phrases)
-                + ". Note: trace kernel names identify execution path only; actual Tensor Core utilization requires hardware counters."
+                + f". Note: trace kernel names identify execution path only; actual {hw_unit} utilization requires hardware counters."
             )
 
             findings.append(
@@ -188,13 +198,13 @@ class ScalarComputePathDetector(BaseDetector):
                     evidence=evidence,
                     root_cause=(
                         f"Heavy compute kernels in `{fam.family}` executed on a scalar/SIMT path "
-                        f"(non-Tensor-Core) rather than TF32/BF16/FP16 Tensor Core kernels. "
-                        f"Kernel names identify the execution path; hardware counters (`ncu`) are required to measure actual Tensor Core utilization."
+                        f"(non-{hw_unit}) rather than {fast_path_label} kernels. "
+                        f"Kernel names identify the execution path; hardware counters ({profiler_tool}) are required to measure actual {hw_unit} utilization."
                     ),
                     recommendations=[
                         _backend_precision_hint(fam),
-                        "Run a controlled A/B comparison with identical inputs and identical checkpoint save settings before vs. after changing precision/TF32 flags: verify separately on forward and backward whether kernel names switch to Tensor Core kernels, measure exact GPU time delta, and validate numerical accuracy.",
-                        "Verify actual Tensor Core utilization with hardware counters (e.g., Nsight Compute / `ncu`) after confirming the execution path switch.",
+                        f"Run a controlled A/B comparison with identical inputs and identical checkpoint save settings before vs. after changing {precision_label} flags: verify separately on forward and backward whether kernel names switch to {hw_unit} kernels, measure exact GPU time delta, and validate numerical accuracy.",
+                        f"Verify actual {hw_unit} utilization with hardware counters (e.g., {profiler_tool}) after confirming the execution path switch.",
                     ],
                 )
             )

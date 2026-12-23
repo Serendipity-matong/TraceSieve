@@ -117,12 +117,16 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
     else:
         scope = ""
 
+    is_rocm = backend in ("miopen", "rocblas", "ck")
+    hw_unit = "Matrix Core (MFMA)" if is_rocm else "Tensor Core"
+    profiler_tool = "`rocprofv3`" if is_rocm else "Nsight Compute（`ncu`）"
+
     if len(hits) <= 1:
         dur_str = _fmt_ms(hits[0][2] if hits else tot_ms)
     else:
         parts = " + ".join(f"{lbl} {_fmt_ms(ms)}" for _, lbl, ms in hits)
         dur_str = f"共 {_fmt_ms(tot_ms)}：{parts}" if "unknown" in hit_keys else parts
-    title = f"`{fam}` {scope}命中非 Tensor Core 标量/SIMT kernel（{dur_str}）"
+    title = f"`{fam}` {scope}命中非 {hw_unit} 标量/SIMT kernel（{dur_str}）"
 
     dir_parts: List[str] = []
     for key, label in (("forward", "前向"), ("backward", "反向"), ("unknown", "未归属方向")):
@@ -137,9 +141,6 @@ def _zh_scalar_compute_path(f: Finding, ev: Dict[str, Any]) -> Tuple[str, str, s
                 f"（该方向关联算子总 GPU 耗时 {_fmt_ms(dp_op_ms)}，占比 {dp_share:.1f}%）"
             )
 
-    is_rocm = backend in ("miopen", "rocblas", "ck")
-    hw_unit = "Matrix Core (MFMA)" if is_rocm else "Tensor Core"
-    profiler_tool = "`rocprofv3`" if is_rocm else "Nsight Compute（`ncu`）"
     summary = (
         f"计算算子族 `{fam}`（后端 `{backend}`）共发射 {tot_cnt} 次非 {hw_unit} 标量/SIMT kernel，"
         f"累计 {_fmt_ms(tot_ms)}（占分析窗口 {share:.1f}%；该算子族关联总 GPU 耗时 {_fmt_ms(fam_gpu_ms)}）。"
