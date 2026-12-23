@@ -35,9 +35,14 @@ class RaggedLoopDetector(BaseDetector):
         if not ir.op_aggregates:
             return []
 
-        # Group qualifying dynamic-shape micro-ops by Python call site so loop-level impact is clear
+        # Group qualifying dynamic-shape micro-ops by Python call site so loop-level impact is clear.
+        # Skip unattributed "<top-level>"/"<unknown>" buckets: when traces lack Python stacks
+        # (with_stack=False), distinct static layers collapse into one bucket and would falsely
+        # look like a dynamic-shape loop.
         by_site: Dict[str, List[OpAggregateRecord]] = defaultdict(list)
         for op in ir.op_aggregates:
+            if not op.call_site or op.call_site in ("<top-level>", "<unknown>"):
+                continue
             if op.call_count < self.min_calls:
                 continue
             if op.unique_shape_count < self.min_unique_shapes:

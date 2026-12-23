@@ -170,8 +170,19 @@ class LaunchOverheadDetector(BaseDetector):
 
 
 def _is_mostly_static_shapes(ir: UnifiedTraceIR) -> bool:
-    """Return True if tracked repeated ops show low shape dynamism (friendly to CUDA Graphs)."""
-    repeated = [o for o in ir.op_aggregates if o.call_count >= 8 and o.unique_shape_count > 0]
+    """Return True if tracked repeated ops show low shape dynamism (friendly to CUDA Graphs).
+
+    Ignore unattributed ``<top-level>`` / ``<unknown>`` buckets because without Python stacks
+    (``with_stack=False``) static ops from different layers collapse into one aggregate.
+    """
+    repeated = [
+        o
+        for o in ir.op_aggregates
+        if o.call_site
+        and o.call_site not in ("<top-level>", "<unknown>")
+        and o.call_count >= 8
+        and o.unique_shape_count > 0
+    ]
     if not repeated:
         return True
     dynamic_ops = [

@@ -688,3 +688,44 @@ def test_rocm_hip_rccl_and_trailing_idle_in_native_analyzers_and_loader(tmp_path
     assert "cudaMemcpyAsync" not in sync_names
     # Trailing gap [4140, 5200] must be captured
     assert any(g.start_us >= 4139.0 and g.end_us >= 5199.0 for g in tl.idle_gaps)
+
+
+def test_unattributed_top_level_ops_do_not_trigger_ragged_loop_or_suppress_cuda_graph() -> None:
+    """Without Python stacks, distinct static layers collapse to <top-level> and must not false-fire RAGGED_LOOP."""
+    from tracesieve.detectors.launch_overhead import LaunchOverheadDetector
+    from tracesieve.detectors.ragged_loop import RaggedLoopDetector
+    from tracesieve.schema import IdleGapRecord, OpAggregateRecord, StepSummary, UnifiedTraceIR
+
+    ir = UnifiedTraceIR(
+        source_paths=["no_stack_trace.json"],
+        step_summary=StepSummary(total_time_us=20_000.0, compute_us=10_000.0, true_idle_us=10_000.0),
+        op_aggregates=[
+            OpAggregateRecord(
+                op_name="aten::mm",
+                call_site="<top-level>",
+                call_count=12,
+                total_cpu_us=400.0,
+                total_gpu_us=240.0,
+                mean_gpu_us=20.0,
+                total_kernel_launches=12,
+                unique_shape_count=6,
+                sample_shapes=["[32, 64]x[64, 128]", "[32, 128]x[128, 256]", "[32, 256]x[256, 64]"],
+            )
+        ],
+        idle_gaps=[
+            IdleGapRecord(
+                gap_id=i,
+                start_us=float(i * 1000),
+                end_us=float(i * 1000 + 400),
+                dur_us=400.0,
+                label="CPU_OP_DOMINATED",
+                covering_cpu_op="aten::mm",
+            )
+            for i in range(10)
+        ],
+    )
+
+    assert RaggedLoopDetector().detect(ir) == []
+    launch_findings = LaunchOverheadDetector().detect(ir)
+    assert len(launch_findings) == 1
+    assert launch_findings[0].evidence["static_shape_friendly"] is True
