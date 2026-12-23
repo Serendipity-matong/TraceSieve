@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -71,13 +72,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "analyze":
-        report = analyze_trace(
-            trace_path=args.trace_path,
-            rank=args.rank,
-            step=args.step,
-            annotation=args.annotation,
-            enable_critical_path=not args.no_critical_path,
-        )
+        try:
+            report = analyze_trace(
+                trace_path=args.trace_path,
+                rank=args.rank,
+                step=args.step,
+                annotation=args.annotation,
+                enable_critical_path=not args.no_critical_path,
+            )
+        except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+            print(f"Error analyzing trace: {exc}", file=sys.stderr)
+            return 1
         md = "" if args.advise_only else render_markdown_report(report, lang=args.lang)
         if args.advise or args.advise_only:
             try:
@@ -97,30 +102,42 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 heading = "## AI 简明优化建议" if args.lang == "zh" else "## Concise AI Suggestions"
                 md = f"{md.rstrip()}\n\n---\n\n{heading}\n\n{advice_md}\n"
-        if args.output:
-            Path(args.output).write_text(md, encoding="utf-8")
-            print(f"Markdown report written to: {args.output}")
-        else:
-            print(md)
-        if args.json_out:
-            Path(args.json_out).write_text(report.model_dump_json(indent=2), encoding="utf-8")
-            print(f"JSON report written to: {args.json_out}")
+        try:
+            if args.output:
+                Path(args.output).write_text(md, encoding="utf-8")
+                print(f"Markdown report written to: {args.output}")
+            else:
+                print(md)
+            if args.json_out:
+                Path(args.json_out).write_text(report.model_dump_json(indent=2), encoding="utf-8")
+                print(f"JSON report written to: {args.json_out}")
+        except OSError as exc:
+            print(f"Error writing output: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "diff":
-        comp = compare_traces(
-            baseline_path=args.baseline,
-            candidate_path=args.candidate,
-            baseline_label=args.baseline_label,
-            candidate_label=args.candidate_label,
-            enable_critical_path=not args.no_critical_path,
-        )
+        try:
+            comp = compare_traces(
+                baseline_path=args.baseline,
+                candidate_path=args.candidate,
+                baseline_label=args.baseline_label,
+                candidate_label=args.candidate_label,
+                enable_critical_path=not args.no_critical_path,
+            )
+        except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+            print(f"Error comparing traces: {exc}", file=sys.stderr)
+            return 1
         md = render_comparison_markdown(comp, lang=args.lang)
-        if args.output:
-            Path(args.output).write_text(md, encoding="utf-8")
-            print(f"Comparison report written to: {args.output}")
-        else:
-            print(md)
+        try:
+            if args.output:
+                Path(args.output).write_text(md, encoding="utf-8")
+                print(f"Comparison report written to: {args.output}")
+            else:
+                print(md)
+        except OSError as exc:
+            print(f"Error writing output: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     return 1

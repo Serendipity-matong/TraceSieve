@@ -729,3 +729,36 @@ def test_unattributed_top_level_ops_do_not_trigger_ragged_loop_or_suppress_cuda_
     launch_findings = LaunchOverheadDetector().detect(ir)
     assert len(launch_findings) == 1
     assert launch_findings[0].evidence["static_shape_friendly"] is True
+
+
+def test_cli_returns_clean_error_on_missing_or_corrupt_trace(tmp_path: Path, capsys) -> None:
+    """CLI analyze/diff must report clean stderr errors and exit code 1 instead of raw tracebacks."""
+    from tracesieve.cli import main
+
+    # Missing file
+    rc = main(["analyze", str(tmp_path / "does_not_exist.json")])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Error analyzing trace:" in err
+
+    # Corrupt JSON
+    bad = tmp_path / "corrupt.json"
+    bad.write_text("{not valid json", encoding="utf-8")
+    rc = main(["analyze", str(bad)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Error analyzing trace:" in err
+
+    # Missing baseline in diff
+    rc = main(["diff", str(tmp_path / "a.json"), str(tmp_path / "b.json")])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Error comparing traces:" in err
+
+    # Unwritable output path (directory as output file)
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"traceEvents": []}), encoding="utf-8")
+    rc = main(["analyze", str(good), "--no-critical-path", "-o", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Error writing output:" in err
