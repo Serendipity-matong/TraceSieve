@@ -384,3 +384,9 @@ def test_advisor_retry_on_transient_http_and_usage_metadata(monkeypatch: pytest.
     # Stateless client must not store mutable last_model/last_usage attributes
     assert not hasattr(client, "last_model")
     assert not hasattr(client, "last_usage")
+
+    # Top-level package export parity
+    import tracesieve
+
+    assert tracesieve.LLMClientError is LLMClientError
+    assert "LLMClientError" in tracesieve.__all__

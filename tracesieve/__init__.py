@@ -3,6 +3,7 @@
 from .engine import analyze_trace, compare_traces
 from .reporting import (
     AdviceResult,
+    LLMClientError,
     LLMConfig,
     OpenAICompatClient,
     SimpleSuggestion,
@@ -26,6 +27,7 @@ __all__ = [
     "ComparisonReport",
     "DiagnosisReport",
     "Finding",
+    "LLMClientError",
     "LLMConfig",
     "OpenAICompatClient",
     "Severity",
