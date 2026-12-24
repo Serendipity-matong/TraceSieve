@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -75,12 +76,15 @@ if mode == "Single / Multi-Rank Diagnosis":
         cur_key = _upload_key(uploads, enable_cp)
         if st.button("Run Diagnosis", type="primary"):
             with st.spinner("Analyzing trace with TraceSieve native engine..."):
-                with tempfile.TemporaryDirectory() as tmp:
-                    trace_target = _save_uploads(uploads, Path(tmp))
-                    st.session_state["diag_report"] = analyze_trace(
-                        trace_target, enable_critical_path=enable_cp
-                    )
-                    st.session_state["diag_key"] = cur_key
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        trace_target = _save_uploads(uploads, Path(tmp))
+                        st.session_state["diag_report"] = analyze_trace(
+                            trace_target, enable_critical_path=enable_cp
+                        )
+                        st.session_state["diag_key"] = cur_key
+                except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+                    st.error(f"Failed to analyze trace: {exc}")
 
         if st.session_state.get("diag_key") == cur_key and "diag_report" in st.session_state:
             report = st.session_state["diag_report"]
@@ -180,17 +184,20 @@ else:
         cur_diff_key = (_upload_key(base_files, enable_cp), _upload_key(cand_files, enable_cp))
         if st.button("Run A/B Comparison", type="primary"):
             with st.spinner("Comparing baseline vs. optimized traces..."):
-                with tempfile.TemporaryDirectory() as tmp:
-                    base_dir = Path(tmp) / "baseline"
-                    cand_dir = Path(tmp) / "candidate"
-                    base_dir.mkdir()
-                    cand_dir.mkdir()
-                    b_target = _save_uploads(base_files, base_dir)
-                    c_target = _save_uploads(cand_files, cand_dir)
-                    st.session_state["diff_report"] = compare_traces(
-                        b_target, c_target, enable_critical_path=enable_cp
-                    )
-                    st.session_state["diff_key"] = cur_diff_key
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        base_dir = Path(tmp) / "baseline"
+                        cand_dir = Path(tmp) / "candidate"
+                        base_dir.mkdir()
+                        cand_dir.mkdir()
+                        b_target = _save_uploads(base_files, base_dir)
+                        c_target = _save_uploads(cand_files, cand_dir)
+                        st.session_state["diff_report"] = compare_traces(
+                            b_target, c_target, enable_critical_path=enable_cp
+                        )
+                        st.session_state["diff_key"] = cur_diff_key
+                except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+                    st.error(f"Failed to compare traces: {exc}")
 
         if st.session_state.get("diff_key") == cur_diff_key and "diff_report" in st.session_state:
             comp = st.session_state["diff_report"]
