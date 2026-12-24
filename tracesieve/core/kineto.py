@@ -97,6 +97,14 @@ _TENSOR_CORE_KERNEL_MARKERS = (
     "hopper_",
     "wgmma",
     "gmma",
+    # AMD ROCm Matrix Core (MFMA / XDLops) markers: Tensile MI*, CK xdl*, MIOpen iGEMM gtcx*
+    "mfma",
+    "xdl_cshuffle",
+    "xdlops",
+    "_mi16x16",
+    "_mi32x32",
+    "_mi4x4",
+    "gtcx",
 )
 
 _SCALAR_SIMT_KERNEL_MARKERS = (

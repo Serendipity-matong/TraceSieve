@@ -487,3 +487,28 @@ def test_compute_path_labels_rocm_backends_and_handles_zero_dur_launch() -> None
     assert "Matrix Core GPU Time" in md_en and "rocprofv3" in md_en and "Nsight Compute" not in md_en
     assert "Matrix Core GPU 耗时" in md_zh and "rocprofv3" in md_zh and "Nsight Compute" not in md_zh
     assert "非 Matrix Core (MFMA)" in md_zh
+
+
+def test_rocm_matrix_core_mfma_xdlops_and_wrw_direction() -> None:
+    """AMD Tensile MFMA, CK XDLops, and MIOpen iGEMM gtcx kernels must count as Matrix Core, and wrw as backward."""
+    from tracesieve.analyzers.compute_path import extract_compute_path_profile
+    from tracesieve.core.kineto import classify_compute_kernel_path
+
+    assert classify_compute_kernel_path("Cijk_Ailk_Bljk_B_BS_MT64x288x64_MI16x16x1_SN") == "tensor_core"
+    assert classify_compute_kernel_path("_ZN2ck16tensor_operation6device39kernel_grouped_conv_fwd_xdl_cshuffle_v3") == "tensor_core"
+    assert classify_compute_kernel_path("_ZN2ck16tensor_operation6device37kernel_batched_gemm_xdlops_bwd_weight") == "tensor_core"
+    assert classify_compute_kernel_path("igemm_wrw_gtcx3_nhwc_bf16_bx0_ex1") == "tensor_core"
+    assert classify_compute_kernel_path("Cijk_Ailk_Bljk_SB_MT64x64_sgemm") == "scalar_simt"
+
+    events = [
+        {"ph": "X", "cat": "kernel", "name": "Cijk_Ailk_Bljk_B_BS_MT64x288x64_MI16x16x1_SN", "pid": 0, "tid": 7, "ts": 100.0, "dur": 2000.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "igemm_fwd_gtcx3_nhwc_bf16_bx0_ex1", "pid": 0, "tid": 7, "ts": 2200.0, "dur": 1500.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "igemm_wrw_gtcx3_nhwc_bf16_bx0_ex1", "pid": 0, "tid": 7, "ts": 3800.0, "dur": 1800.0, "args": {"stream": 7}},
+    ]
+    prof = extract_compute_path_profile(events)
+    by_fam = {f.family: f for f in prof.families}
+    assert by_fam["gemm"].backend == "rocblas"
+    assert abs(by_fam["gemm"].total_tensor_core_us - 2000.0) < 1e-3
+    assert by_fam["conv"].backend == "miopen"
+    assert by_fam["conv"].forward is not None and abs(by_fam["conv"].forward.tensor_core_total_us - 1500.0) < 1e-3
+    assert by_fam["conv"].backward is not None and abs(by_fam["conv"].backward.tensor_core_total_us - 1800.0) < 1e-3

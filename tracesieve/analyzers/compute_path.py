@@ -177,7 +177,7 @@ def _classify_compute_family(
 
 def _infer_kernel_direction(kname: str) -> str:
     low = kname.lower()
-    if any(t in low for t in ("dgrad", "wgrad", "kbackward", "kbwd", "backward", "bwd")):
+    if any(t in low for t in ("dgrad", "wgrad", "kbackward", "kbwd", "backward", "bwd", "_wrw_", "igemm_wrw")):
         return "backward"
     if any(t in low for t in ("fprop", "kforward", "kfwd", "forward", "fwd")):
         return "forward"
