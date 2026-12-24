@@ -238,9 +238,9 @@ def analyze_timeline(
     for g in idx.gpu_events:
         if g.dur <= 0:
             continue
-        corr = g.corr if g.corr > 0 else g.ext_id
-        if corr > 0:
-            gpu_start_corrs.append((g.ts, corr))
+        # Strictly stay in the runtime correlation namespace (never alias `ext_id` into `corr`)
+        if g.corr > 0:
+            gpu_start_corrs.append((g.ts, g.corr))
         if g.is_comm:
             gpu_comm_intervals.append((g.ts, g.end))
         elif g.cat in ("gpu_memcpy", "gpu_memset"):
@@ -270,8 +270,8 @@ def analyze_timeline(
     win_start = all_gpu_intervals[0][0]
     win_end = all_gpu_intervals[-1][1]
     if dataloader_intervals:
-        win_start = min(win_start, dataloader_intervals[0][0])
-        win_end = max(win_end, dataloader_intervals[-1][1])
+        win_start = min(win_start, min(s for s, _ in dataloader_intervals))
+        win_end = max(win_end, max(e for _, e in dataloader_intervals))
 
     # Extend `win_end` to capture trailing host work (e.g. end-of-step Python GC or
     # CPU post-processing) running inside the final ProfilerStep after the last GPU op.
@@ -421,12 +421,17 @@ def _classify_gaps_sweep(
     for gap_id, start, end in raw_gaps:
         dur = end - start
 
-        # Locate the launch of the first GPU event starting at `end`
+        # Locate the launch of a GPU event starting at `end` (scan all concurrent hits within tolerance)
         while gi < ng and sorted_gpu_starts[gi][0] < end - 1.0:
             gi += 1
         next_launch: Optional[Tuple[float, float, str]] = None
-        if gi < ng and sorted_gpu_starts[gi][0] <= end + 2.0:
-            next_launch = runtime_by_corr.get(sorted_gpu_starts[gi][1])
+        gj = gi
+        while gj < ng and sorted_gpu_starts[gj][0] <= end + 2.0:
+            cand_launch = runtime_by_corr.get(sorted_gpu_starts[gj][1])
+            if cand_launch is not None:
+                next_launch = cand_launch
+                break
+            gj += 1
 
         while si < ns and sorted_sync[si][0] < end:
             if sorted_sync[si][1] >= start - 50.0:

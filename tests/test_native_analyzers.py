@@ -805,3 +805,39 @@ def test_interval_overlap_us_binary_search_edges_and_speed() -> None:
 
     big = [(i * 10.0, i * 10.0 + 4.0) for i in range(20_000)]
     assert interval_overlap_us(199_991.0, 199_993.0, big) == 2.0
+
+
+def test_timeline_isolates_ext_id_scans_concurrent_starts_and_unsorted_dl_intervals() -> None:
+    """Timeline must not mix External id with correlation, must scan concurrent launches at gap end, and accept unsorted DL spans."""
+    from tracesieve.analyzers.timeline import analyze_timeline
+
+    # Case 1: GPU kernel lacks correlation and only has External id=1 which collides with an early runtime corr=1
+    events_ext = [
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "k1", "pid": 0, "tid": 7, "ts": 120.0, "dur": 200.0, "args": {"correlation": 1, "stream": 7}},
+        # Gap [320, 2320] (2000us) followed by k2 with NO correlation, only External id=1
+        {"ph": "X", "cat": "kernel", "name": "k2", "pid": 0, "tid": 7, "ts": 2320.0, "dur": 200.0, "args": {"External id": 1, "stream": 7}},
+    ]
+    tl1 = analyze_timeline(events_ext, dataloader_intervals=[(3000.0, 3500.0), (0.0, 50.0)])
+    # Unsorted dataloader_intervals must still extend win_start to 0 and win_end to 3500
+    assert abs(tl1.step_summary.total_time_us - 3500.0) < 1e-3
+    mid_gap = next(g for g in tl1.idle_gaps if abs(g.start_us - 320.0) < 1.0)
+    # Must NOT collide with early corr=1 and mislabel as UNEXPLAINED_GPU_WAIT
+    assert mid_gap.label != "UNEXPLAINED_GPU_WAIT"
+    assert mid_gap.submit_latency_us == 0.0
+
+    # Case 2: Two concurrent GPU events start at exact gap end (2320): first has unlinked corr=999, second has queued corr=2
+    events_conc = [
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 100.0, "dur": 10.0, "args": {"correlation": 1}},
+        {"ph": "X", "cat": "kernel", "name": "k1", "pid": 0, "tid": 7, "ts": 120.0, "dur": 200.0, "args": {"correlation": 1, "stream": 7}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaStreamWaitEvent", "pid": 1, "tid": 1, "ts": 200.0, "dur": 5.0, "args": {"correlation": 0}},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "pid": 1, "tid": 1, "ts": 210.0, "dur": 10.0, "args": {"correlation": 2}},
+        # Unlinked event at 2320 first, then queued k2 at 2320
+        {"ph": "X", "cat": "gpu_memset", "name": "memset", "pid": 0, "tid": 8, "ts": 2320.0, "dur": 10.0, "args": {"correlation": 999, "stream": 8}},
+        {"ph": "X", "cat": "kernel", "name": "k2", "pid": 0, "tid": 7, "ts": 2320.0, "dur": 200.0, "args": {"correlation": 2, "stream": 7}},
+    ]
+    tl2 = analyze_timeline(events_conc)
+    gap2 = next(g for g in tl2.idle_gaps if abs(g.start_us - 320.0) < 1.0)
+    assert gap2.label == "UNEXPLAINED_GPU_WAIT"
+    assert gap2.top_runtime == "cudaStreamWaitEvent"
+    assert gap2.submit_latency_us >= 2000.0
