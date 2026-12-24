@@ -390,3 +390,54 @@ def test_advisor_retry_on_transient_http_and_usage_metadata(monkeypatch: pytest.
 
     assert tracesieve.LLMClientError is LLMClientError
     assert "LLMClientError" in tracesieve.__all__
+
+
+def test_infer_gpu_backend_uses_top_comm_kernels_and_heaviest_ops() -> None:
+    """Backend inference must inspect single-rank top_comm_kernels and top-GPU ops (not insertion order)."""
+    from tracesieve.reporting.advisor import _infer_gpu_backend
+    from tracesieve.schema import (
+        DiagnosisReport,
+        KernelMatchStat,
+        OpAggregateRecord,
+        StepSummary,
+        StragglerInfo,
+        UnifiedTraceIR,
+    )
+
+    # Case 1: Single-rank RCCL comm trace with worst_collective_name=None
+    rep_rccl = DiagnosisReport(
+        ir=UnifiedTraceIR(
+            source_paths=["single_rank_rccl.json"],
+            step_summary=StepSummary(total_time_us=10_000.0, exposed_comm_us=5_000.0),
+            straggler_info=StragglerInfo(
+                total_comm_kernel_count=10,
+                top_comm_kernels=[KernelMatchStat(kernel_name="rcclKernel_AllReduce_Sum_bf16", count=10, total_us=5000.0)],
+            ),
+        ),
+        findings=[],
+    )
+    assert _infer_gpu_backend(rep_rccl) == "rocm"
+
+    # Case 2: 15 tiny generic ops inserted before the heaviest Tensile GEMM op
+    tiny_ops = [
+        OpAggregateRecord(
+            op_name=f"aten::add_{i}",
+            total_gpu_us=10.0,
+            kernel_breakdown=[KernelMatchStat(kernel_name="vectorized_elementwise_kernel", count=1, total_us=10.0)],
+        )
+        for i in range(15)
+    ]
+    heavy_rocm = OpAggregateRecord(
+        op_name="aten::mm",
+        total_gpu_us=50_000.0,
+        kernel_breakdown=[KernelMatchStat(kernel_name="Cijk_Ailk_Bljk_MT64x64_MI16x16x1", count=1, total_us=50_000.0)],
+    )
+    rep_ordered = DiagnosisReport(
+        ir=UnifiedTraceIR(
+            source_paths=["late_heavy_op.json"],
+            step_summary=StepSummary(total_time_us=60_000.0, compute_us=50_150.0),
+            op_aggregates=tiny_ops + [heavy_rocm],
+        ),
+        findings=[],
+    )
+    assert _infer_gpu_backend(rep_ordered) == "rocm"

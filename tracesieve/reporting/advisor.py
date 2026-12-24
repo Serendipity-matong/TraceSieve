@@ -231,12 +231,16 @@ def _infer_gpu_backend(report: DiagnosisReport) -> str:
             samples.append(fam.backend)
     if ir.straggler_info.worst_collective_name:
         samples.append(ir.straggler_info.worst_collective_name)
+    for ck in ir.straggler_info.top_comm_kernels[:5]:
+        if ck.kernel_name:
+            samples.append(ck.kernel_name)
     for g in ir.idle_gaps[:20]:
         if g.sync_call_name:
             samples.append(g.sync_call_name)
         if g.top_runtime:
             samples.append(g.top_runtime)
-    for op in ir.op_aggregates[:12]:
+    top_gpu_ops = sorted(ir.op_aggregates, key=lambda o: o.total_gpu_us, reverse=True)[:12]
+    for op in top_gpu_ops:
         for k in op.kernel_breakdown[:3]:
             samples.append(k.kernel_name)
 
